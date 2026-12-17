@@ -75,7 +75,17 @@ struct OplusBleAdvertisement {
 impl OplusBleAdvertisement {
     #[zbus(property, name = "Type")]
     fn adv_type(&self) -> String {
-        "peripheral".to_string()
+        "broadcast".to_string()
+    }
+
+    #[zbus(property, name = "MinInterval")]
+    fn min_interval(&self) -> u32 {
+        1000
+    }
+
+    #[zbus(property, name = "MaxInterval")]
+    fn max_interval(&self) -> u32 {
+        2000
     }
 
     #[zbus(property, name = "ServiceUUIDs")]
@@ -112,6 +122,14 @@ pub async fn run_ble_wakeup_advertiser(
     device_store: crate::SharedStore,
     is_connected: Arc<AtomicBool>,
 ) {
+    let ble_adv_enabled = std::env::var("OPLUS_BLE_ADV")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !ble_adv_enabled {
+        info!("BLE Cross-Wakeup: disabled by default to prevent 2.4GHz wireless keyboard/mouse interference (set OPLUS_BLE_ADV=1 to enable)");
+        return;
+    }
+
     let conn = match zbus::Connection::system().await {
         Ok(c) => c,
         Err(e) => {

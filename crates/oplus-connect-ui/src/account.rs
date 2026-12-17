@@ -62,31 +62,31 @@ impl AccountBrand {
         let cb = self.callback_url();
         format!(
             r#"<!DOCTYPE html>
-<html lang="en">
+<html lang="vi">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sign in — OPPO Account</title>
+  <title>Đăng nhập — Tài khoản OPPO</title>
   <style>
     body {{ margin: 0; background: #f7f8fa; font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; color: #333; }}
     .msg {{ text-align: center; font-size: 14px; opacity: 0.7; }}
   </style>
 </head>
 <body>
-  <div class="msg">Loading OPPO Account sign-in…</div>
+  <div class="msg">Đang tải trang đăng nhập tài khoản OPPO…</div>
   <script src="https://id.heytap.com/packages/account_web_sdk/index.umd.js"></script>
   <script>
     (function() {{
       var AccountClient = window.account_web_sdk;
       if (!AccountClient) {{
-        document.querySelector('.msg').innerText = 'Failed to load HeyTap Account SDK. Check network connection.';
+        document.querySelector('.msg').innerText = 'Không tải được SDK tài khoản HeyTap. Hãy kiểm tra kết nối mạng.';
         return;
       }}
       var sdk = new AccountClient({{ brand: {brand_expr}, environment: "prod", enableLog: false }});
       sdk.loginPopper({{
         bizAppKey: "{app_key}",
         callbackUrl: "{cb}",
-        language: "en-US",
+        language: "vi-VN",
         onSuccess: function(code) {{
           window.location.href = "{cb}?code=" + encodeURIComponent(code);
         }},

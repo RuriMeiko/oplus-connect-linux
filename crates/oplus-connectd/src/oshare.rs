@@ -41,6 +41,8 @@ pub struct OShareRouter {
     pub pending_downloads: Vec<String>,
     /// Local mTLS upload server (PC -> Phone)
     pub upload_server: Option<crate::oshare_transfer::OShareUploadServer>,
+    /// Last requested `ls` path (used to label the saved listing state)
+    pub last_list_path: String,
 }
 
 struct IncomingFile {
@@ -384,19 +386,58 @@ impl OShareRouter {
                     .pointer("/result/data/result")
                     .and_then(|v| v.as_array())
                     .or_else(|| val.pointer("/result/data").and_then(|v| v.as_array()));
+                let _ = fs::write(
+                    "/tmp/oplus-files-raw.json",
+                    serde_json::json!({
+                        "api": api,
+                        "path": self.last_list_path,
+                        "status": status,
+                        "raw": val,
+                    })
+                    .to_string(),
+                );
                 if let Some(arr) = items {
                     info!("  === PHONE FILES ({api}, {} items, status={status}) ===", arr.len());
-                    for item in arr.iter().take(40) {
-                        let is_dir = item.get("isDir").or_else(|| item.get("folder")).and_then(|v| v.as_bool()).unwrap_or(false)
-                            || item.get("fileType").and_then(|v| v.as_str()) == Some("files")
-                            || item.get("folderItem").is_some();
+                    let base = self.last_list_path.clone();
+                    let mut norm: Vec<serde_json::Value> = Vec::new();
+                    for item in arr.iter() {
+                        let is_dir = item.get("isDir").or_else(|| item.get("folder")).or_else(|| item.get("isFolder")).and_then(|v| v.as_bool()).unwrap_or(false)
+                            || item.get("fileType").and_then(|v| v.as_str()).map(|s| s == "files" || s == "folder" || s == "dir" || s == "directory").unwrap_or(false);
                         let name = item.get("fileName").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or("?");
                         let size = item.get("fileSize").or_else(|| item.get("size")).and_then(|v| v.as_u64()).unwrap_or(0);
-                        let path = item.get("filePath").or_else(|| item.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+                        let raw_path = item.get("filePath").or_else(|| item.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+                        let path = if raw_path.is_empty() {
+                            format!("{}/{}", base.trim_end_matches('/'), name)
+                        } else {
+                            raw_path.to_string()
+                        };
+                        let display_name = if !is_dir {
+                            std::path::Path::new(&path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(name)
+                        } else {
+                            name
+                        };
                         let id = item.get("fileId").map(|v| v.to_string()).unwrap_or_default();
                         let tag = if is_dir { "[DIR] " } else { "[FILE]" };
-                        info!("    {tag} {name} ({size}B, id={id})  {path}");
+                        info!("    {tag} {display_name} ({size}B, id={id})  {path}");
+                        norm.push(serde_json::json!({
+                            "name": display_name,
+                            "is_dir": is_dir,
+                            "size": size,
+                            "path": path,
+                        }));
                     }
+                    let _ = fs::write(
+                        "/tmp/oplus-connectd-files.json",
+                        serde_json::json!({
+                            "path": base,
+                            "status": status,
+                            "items": norm,
+                        })
+                        .to_string(),
+                    );
                     if arr.len() > 40 {
                         info!("    ... and {} more", arr.len() - 40);
                     }

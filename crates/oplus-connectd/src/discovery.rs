@@ -463,6 +463,7 @@ pub async fn run_discovery_engine(
     databus_tx: broadcast::Sender<String>,
     device_store: crate::SharedStore,
     scp_port: u16,
+    is_connected: Arc<AtomicBool>,
 ) {
     let reg_evict = registry.clone();
     let tx_evict = databus_tx.clone();
@@ -488,12 +489,19 @@ pub async fn run_discovery_engine(
         run_lan_mdns_and_probe_loop(reg_mdns, tx_mdns, st_mdns, scp_port).await;
     });
 
-    let reg_ble = registry.clone();
-    let tx_ble = databus_tx.clone();
-    let st_ble = device_store.clone();
-    tokio::spawn(async move {
-        run_ble_central_scanner(reg_ble, tx_ble, st_ble).await;
-    });
+    let ble_scan_enabled = std::env::var("OPLUS_BLE_SCAN")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if ble_scan_enabled {
+        let reg_ble = registry.clone();
+        let tx_ble = databus_tx.clone();
+        let st_ble = device_store.clone();
+        tokio::spawn(async move {
+            run_ble_central_scanner(reg_ble, tx_ble, st_ble, is_connected).await;
+        });
+    } else {
+        info!("BLE Discovery: disabled by default to prevent 2.4GHz wireless keyboard/mouse interference (set OPLUS_BLE_SCAN=1 to enable)");
+    }
 }
 
 async fn run_lan_mdns_and_probe_loop(
@@ -598,6 +606,7 @@ async fn run_ble_central_scanner(
     registry: SharedDiscovery,
     databus_tx: broadcast::Sender<String>,
     device_store: crate::SharedStore,
+    is_connected: Arc<AtomicBool>,
 ) {
     let conn = match zbus::Connection::system().await {
         Ok(c) => c,
@@ -620,7 +629,7 @@ async fn run_ble_central_scanner(
             &(filter,),
         )
         .await;
-    match conn
+    let mut discovering = match conn
         .call_method(
             Some("org.bluez"),
             "/org/bluez/hci0",
@@ -630,15 +639,63 @@ async fn run_ble_central_scanner(
         )
         .await
     {
-        Ok(_) => info!("BLE Discovery: BlueZ LE Central scanner started on hci0"),
-        Err(e) => debug!("BLE Discovery: StartDiscovery returned ({e}) — continuing to observe BlueZ objects"),
-    }
+        Ok(_) => {
+            info!("BLE Discovery: BlueZ LE Central scanner started on hci0");
+            true
+        }
+        Err(e) => {
+            debug!("BLE Discovery: StartDiscovery returned ({e}) — continuing to observe BlueZ objects");
+            false
+        }
+    };
 
     type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     loop {
         tick.tick().await;
+        // Continuous LE scanning while connected interferes with 2.4GHz wireless
+        // keyboards/dongles; stop it once the paired phone is connected and resume
+        // when disconnected.
+        let connected = is_connected.load(Ordering::SeqCst);
+        if connected {
+            if discovering {
+                let _ = conn
+                    .call_method(
+                        Some("org.bluez"),
+                        "/org/bluez/hci0",
+                        Some("org.bluez.Adapter1"),
+                        "StopDiscovery",
+                        &(),
+                    )
+                    .await;
+                discovering = false;
+                info!("BLE Discovery: paused LE scan while phone connected");
+            }
+        } else if discovering {
+            let _ = conn
+                .call_method(
+                    Some("org.bluez"),
+                    "/org/bluez/hci0",
+                    Some("org.bluez.Adapter1"),
+                    "StopDiscovery",
+                    &(),
+                )
+                .await;
+            discovering = false;
+        } else if conn
+            .call_method(
+                Some("org.bluez"),
+                "/org/bluez/hci0",
+                Some("org.bluez.Adapter1"),
+                "StartDiscovery",
+                &(),
+            )
+            .await
+            .is_ok()
+        {
+            discovering = true;
+        }
         let reply = match conn
             .call_method(
                 Some("org.bluez"),

@@ -26,10 +26,47 @@ const MACOS_APP_DIR = resolveFirstExisting([
 ]);
 const NEON_SHIM = require("./neon-bridge-shim");
 
+// Force Vietnamese UI language (official Vue frontend follows app.getLocale() -> vi -> vi-VN)
+try {
+  process.env.LOCALE = "vi-VN";
+  process.env.LANG = "vi_VN.UTF-8";
+  process.env.LANGUAGE = "vi";
+  if (electron && electron.app) {
+    try { electron.app.getLocale = () => "vi-VN"; } catch (_) {}
+    try { if (electron.app.commandLine) electron.app.commandLine.appendSwitch("lang", "vi-VN"); } catch (_) {}
+  }
+} catch (_) {}
+
 // Ensure O+Connect config dir exists (let background.js generate its own logConfig.json!)
 try {
   const cfgDir = path.join(os.homedir(), ".config", "O+Connect");
   fs.mkdirSync(cfgDir, { recursive: true });
+} catch (_) {}
+
+// Stub the macOS FinderSync helper bundle metadata that background.js reads/writes
+// (context menu title) so right-click sending works on Linux without RightClickCLI.app.
+try {
+  const mcDir = path.join(
+    os.homedir(),
+    ".config",
+    "oplus-connect-linux-electron",
+    "Resources",
+    "RightClickCLI.app",
+    "Contents",
+    "PlugIns",
+    "FinderSyncExc.appex",
+    "Contents",
+    "Resources"
+  );
+  fs.mkdirSync(mcDir, { recursive: true });
+  const mcPath = path.join(mcDir, "menuConfig.json");
+  if (!fs.existsSync(mcPath)) {
+    fs.writeFileSync(
+      mcPath,
+      JSON.stringify({ contextualMenuForItems: [{ title: "Gửi tới điện thoại" }], contextualMenuForContainers: [] }),
+      "utf-8"
+    );
+  }
 } catch (_) {}
 
 // Point Electron's resourcesPath at the macOS bundle's Resources so assets/pages resolve 1:1
@@ -376,7 +413,7 @@ if (electron && electron.app) {
 
     electron.ipcMain.handle("oplus-linux-pick-upload", async () => {
       const res = await electron.dialog.showOpenDialog({
-        title: "Send files to phone (OPPO Connect)",
+        title: "Gửi tệp tới điện thoại (O+ Connect)",
         properties: ["openFile", "multiSelections"],
       });
       if (res.canceled || !res.filePaths || res.filePaths.length === 0) return [];
@@ -406,8 +443,8 @@ if (electron && electron.app) {
       });
 
       const names = cleanPaths.map((p) => path.basename(p));
-      const label = names.length === 1 ? names[0] : `${names.length} files`;
-      origSpawn("notify-send", ["O+ Connect", `Sending ${label} to phone...`], {
+      const label = names.length === 1 ? names[0] : `${names.length} tệp`;
+      origSpawn("notify-send", ["O+ Connect", `Đang gửi ${label} tới điện thoại...`], {
         stdio: "ignore",
         detached: true,
       }).unref();
@@ -426,7 +463,7 @@ if (electron && electron.app) {
               const tail = buf.toString("utf8");
               if (tail.includes("`put` failed:")) {
                 clearInterval(timer);
-                origSpawn("notify-send", ["O+ Connect", `Failed to send ${label}`], {
+                origSpawn("notify-send", ["O+ Connect", `Gửi ${label} thất bại`], {
                   stdio: "ignore",
                   detached: true,
                 }).unref();
@@ -440,7 +477,7 @@ if (electron && electron.app) {
                 )
               ) {
                 clearInterval(timer);
-                origSpawn("notify-send", ["O+ Connect", `Sent ${label} to OPPO Connect folder!`], {
+                origSpawn("notify-send", ["O+ Connect", `Đã gửi ${label} tới thư mục OPPO Connect!`], {
                   stdio: "ignore",
                   detached: true,
                 }).unref();
@@ -641,6 +678,10 @@ cp.execSync = function (cmd, opts) {
     if (cmd.includes("launchctl") || cmd.includes("osascript") || cmd.includes("defaults ")) {
       return Buffer.from("");
     }
+    // macOS-only FinderSync right-click helper + pluginkit: no-ops on Linux (handled by oplus-connect-send / KDE service menu)
+    if (cmd.includes("RightClickCLI.app") || cmd.includes("pluginkit")) {
+      return Buffer.from("");
+    }
   }
   return origExecSync.apply(this, arguments);
 };
@@ -662,7 +703,9 @@ cp.exec = function (cmd, opts, cb) {
       cmd.includes("O+Connect Service") ||
       cmd.includes("ioreg") ||
       cmd.includes("TCC.db") ||
-      cmd.includes("sqlite3"))
+      cmd.includes("sqlite3") ||
+      cmd.includes("RightClickCLI.app") ||
+      cmd.includes("pluginkit"))
   ) {
     console.log("[launcher] Intercepted macOS exec:", cmd.slice(0, 120));
     let out = "";

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+smallvec = "1"
 gtk4 = { version = "0.9", features = ["v4_12"] }
 libadwaita = { version = "0.7", features = ["v1_5"] }
 webkit6 = "0.4"
@@ -15,3 +19,4 @@ serde_json = "1"
 sha2 = "0.10"
 hex = "0.4"
 ureq = { version = "2", features = ["json"] }
+qrcode = "0.14"

@@ -1,6 +1,7 @@
 mod ble_adv;
 mod cast;
 mod cast_webrtc;
+mod expand_cast;
 mod discovery;
 mod usb_cast;
 mod usb_tun;
@@ -37,8 +38,8 @@ static DATABUS_REPLAY_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> 
 #[derive(Parser, Debug)]
 #[command(name = "oplus-connectd", about = "Clean-room Linux O+ Connect daemon")]
 struct Args {
-    /// Local LAN IPv4 address reachable by the ColorOS phone
-    #[arg(long, default_value = "192.168.1.138")]
+    /// Local LAN IPv4 address reachable by the ColorOS phone (auto-detected when empty)
+    #[arg(long, default_value = "")]
     ip: String,
 
     /// TCP probe port (0x27a6)
@@ -77,8 +78,8 @@ struct Args {
     #[arg(long, default_value = "/tmp/oplus-connectd.sock")]
     ctl_sock: String,
 
-    /// Base QR URL
-    #[arg(long, default_value = qr::DEFAULT_QR_BASE_URL)]
+    /// Base QR URL (auto-selected from the signed-in account when empty)
+    #[arg(long, default_value = "")]
     base_url: String,
 }
 
@@ -221,6 +222,7 @@ async fn handle_scp_client(
                                             active_trigger_mode: 0,
                                             model_id: "93CA67".to_string(),
                                             link_type: 1,
+                                            open_connection_mode: 0,
                                         };
                                         let resp = scp::build_wrap_frame(
                                             &frame,
@@ -421,10 +423,12 @@ async fn run_datatrans_server(
             let (notif_out_tx, mut notif_out_rx) =
                 tokio::sync::mpsc::unbounded_channel::<notifications::OutboundNotifMsg>();
             let notif_mgr = notifications::NotificationManager::new(notif_out_tx).await;
+            notif_mgr.dump_state().await;
             let mut cast_servers: std::collections::HashMap<u32, cast::OdmfSignalingServer> =
                 std::collections::HashMap::new();
             let mut usb_casts: std::collections::HashMap<u32, usb_cast::UsbCastSession> =
                 std::collections::HashMap::new();
+            let mut expand_session: Option<expand_cast::ExpandCastSession> = None;
             let mut pending_unlock_screen_off = false;
             let mut clip_watcher_started = false;
             let mut reassembler = oaf::TlReassembler::default();
@@ -445,7 +449,7 @@ async fn run_datatrans_server(
                         let arg = parts.next().unwrap_or("").trim();
                         match verb {
                             "help" | "?" => {
-                                info!("Commands: root | ls [path] | recent | get <phone_path> | put <local_path> | notifs | dismiss <id|all> | reply <id> <text> | cast [pkg|stop] | disconnect | help");
+                                info!("Commands: root | ls [path] | recent | get <phone_path> | put <local_path> | notifs | dismiss <id|all> | reply <id> <text> | cast [pkg|stop] | expand [start [1|2]|stop|status] | disconnect | help");
                             }
                             "disconnect" => {
                                 info!("Disconnecting from phone on user request (stopping active casts & closing SCP TCP)");
@@ -454,6 +458,9 @@ async fn run_datatrans_server(
                                 }
                                 for (_, usrv) in usb_casts.drain() {
                                     usrv.stop();
+                                }
+                                if let Some(mut exp) = expand_session.take() {
+                                    exp.stop();
                                 }
                                 let _ = stream.shutdown().await;
                                 break;
@@ -596,6 +603,175 @@ async fn run_datatrans_server(
                                     }
                                 } else {
                                     warn!("DataBus not ready yet — wait for phone connection");
+                                }
+                            }
+                            "expand" => {
+                                let mut toks = arg.split_whitespace();
+                                let sub = toks.next().unwrap_or("status");
+                                match sub {
+                                    "start" => {
+                                        let mode = toks
+                                            .next()
+                                            .and_then(|s| s.parse::<u8>().ok())
+                                            .filter(|m| *m == 1 || *m == 2)
+                                            .unwrap_or(2);
+                                        if let (Some(cipher), Some(peer_id)) =
+                                            (app_cipher.as_mut(), peer_dev_id)
+                                        {
+                                            if let Some(mut old) = expand_session.take() {
+                                                old.stop();
+                                            }
+                                            let local_ip = stream
+                                                .local_addr()
+                                                .map(|a| a.ip().to_string())
+                                                .unwrap_or_else(|_| "192.168.1.138".to_string());
+                                            let peer_ip = peer.ip().to_string();
+                                            let pc_id = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+                                            let remote_id_hex = hex::encode(peer_id).to_uppercase();
+                                            match expand_cast::ExpandCastSession::start(
+                                                local_ip.clone(),
+                                                peer_ip.clone(),
+                                                friendly_name.clone(),
+                                                "Phone".to_string(),
+                                                "001122334455".to_string(),
+                                                remote_id_hex.clone(),
+                                                mode,
+                                            )
+                                            .await
+                                            {
+                                                Ok(sess) => {
+                                                    let now_ms = std::time::SystemTime::now()
+                                                        .duration_since(std::time::UNIX_EPOCH)
+                                                        .map(|d| d.as_millis() as u64)
+                                                        .unwrap_or(1);
+                                                    let sync = databus::DataBusMsg::build_topic_sync(
+                                                        pc_id,
+                                                        peer_id,
+                                                        &[
+                                                            "Oplus_MacConnect",
+                                                            "Oplus_PcConnect",
+                                                            "Oplus_Cast",
+                                                            "Oplus_ExpandCast",
+                                                            "Oplus_HeySynergy_PCConnect_Relay",
+                                                            "Oplus_HeySynergy_ApplicationRelay_00",
+                                                            "MaterialFlowTopic",
+                                                            "Oplus_Wifi_NetShare",
+                                                            "DEVICEMGR_TOPIC",
+                                                            "Oplus_HeySynergy_PcConnect_SyncNotification",
+                                                            "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher",
+                                                            "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber",
+                                                        ],
+                                                        now_ms,
+                                                    );
+                                                    let general = expand_cast::dbs_msg(
+                                                        pc_id,
+                                                        peer_id,
+                                                        "pc_general_track",
+                                                        serde_json::json!({
+                                                            "is_arm": 0,
+                                                            "gpu_vendor": "AMD",
+                                                            "extMode": mode,
+                                                            "version": "17.20.3"
+                                                        }),
+                                                        now_ms + 1,
+                                                    );
+                                                    let dev_info = expand_cast::dbs_msg(
+                                                        pc_id,
+                                                        peer_id,
+                                                        "pc_device_info",
+                                                        serde_json::json!({
+                                                            "audio_output": 0,
+                                                            "connection_type": 16,
+                                                            "local_device_id": "001122334455",
+                                                            "local_device_name": &friendly_name,
+                                                            "local_device_type": 1,
+                                                            "local_ip": &local_ip,
+                                                            "mode": 1,
+                                                            "remote_device_id": &remote_id_hex,
+                                                            "remote_device_ip": &peer_ip,
+                                                            "remote_device_name": "Phone",
+                                                            "remote_device_type": 10,
+                                                            "rotation_type": 0,
+                                                            "screen_height": 1080,
+                                                            "screen_ratio": 22526776u64,
+                                                            "screen_setting": 0,
+                                                            "screen_width": 1920,
+                                                            "version": "17.20.3"
+                                                        }),
+                                                        now_ms + 2,
+                                                    );
+                                                    for (lbl, m) in [
+                                                        ("topic_sync", sync),
+                                                        ("pc_general_track", general),
+                                                        ("pc_device_info", dev_info),
+                                                    ] {
+                                                        if let Ok(enc) = cipher.encrypt_frame(&m.encode()) {
+                                                            let frame = oaf::frame_tl_data(
+                                                                oaf::session_id::DATABUS_8,
+                                                                &enc,
+                                                            );
+                                                            let _ = stream.write_all(&frame).await;
+                                                            info!(
+                                                                "  <- TX Oplus_ExpandCast `{lbl}` (mode={mode}, {}B)",
+                                                                frame.len()
+                                                            );
+                                                        }
+                                                    }
+                                                    info!(
+                                                        "ExpandCast started (mode={mode}, ODMF port {})",
+                                                        expand_cast::EXPAND_CAST_PORT
+                                                    );
+                                                    expand_session = Some(sess);
+                                                }
+                                                Err(e) => {
+                                                    warn!("Failed to start ExpandCast: {e}");
+                                                }
+                                            }
+                                        } else {
+                                            warn!("DataBus not ready yet — wait for phone connection");
+                                        }
+                                    }
+                                    "stop" => {
+                                        if let Some(mut sess) = expand_session.take() {
+                                            let mode = sess.mode();
+                                            sess.stop();
+                                            if let (Some(cipher), Some(peer_id)) =
+                                                (app_cipher.as_mut(), peer_dev_id)
+                                            {
+                                                let pc_id = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+                                                let now_ms = std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .map(|d| d.as_millis() as u64)
+                                                    .unwrap_or(1);
+                                                let close = expand_cast::dbs_msg(
+                                                    pc_id,
+                                                    peer_id,
+                                                    "close_extend_window",
+                                                    serde_json::json!({}),
+                                                    now_ms,
+                                                );
+                                                if let Ok(enc) = cipher.encrypt_frame(&close.encode()) {
+                                                    let frame = oaf::frame_tl_data(
+                                                        oaf::session_id::DATABUS_8,
+                                                        &enc,
+                                                    );
+                                                    let _ = stream.write_all(&frame).await;
+                                                    info!(
+                                                        "  <- TX Oplus_ExpandCast `close_extend_window` (mode={mode}, {}B)",
+                                                        frame.len()
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            info!("No active ExpandCast session");
+                                        }
+                                    }
+                                    "status" => {
+                                        info!("ExpandCast active={}", expand_session.is_some());
+                                    }
+                                    _ => {
+                                        info!("Usage: expand start [1|2] | expand stop | expand status");
+                                    }
                                 }
                             }
                             "audio" => {
@@ -808,6 +984,7 @@ async fn run_datatrans_server(
                                     notif_mgr.dismiss_cli(None).await;
                                 } else if let Ok(id) = arg.parse::<u32>() {
                                     notif_mgr.dismiss_cli(Some(id)).await;
+                                    notif_mgr.dump_state().await;
                                 } else {
                                     warn!("Usage: dismiss <id|all>");
                                 }
@@ -833,6 +1010,7 @@ async fn run_datatrans_server(
                                         "recent" => oshare_router.build_file_recent_req(&session_id),
                                         _ => {
                                             let path = if arg.is_empty() { "/storage/emulated/0" } else { arg };
+                                            oshare_router.last_list_path = path.to_string();
                                             oshare_router.build_file_path_list_req(path, 1, 50, &session_id)
                                         }
                                     };
@@ -1450,6 +1628,7 @@ async fn run_datatrans_server(
                                                                                         "Oplus_MacConnect",
                                                                                         "Oplus_PcConnect",
                                                                                         "Oplus_Cast",
+                                                                                        "Oplus_ExpandCast",
                                                                                         "Oplus_HeySynergy_PCConnect_Relay",
                                                                                         "Oplus_HeySynergy_ApplicationRelay_00",
                                                                                         "MaterialFlowTopic",
@@ -1486,6 +1665,7 @@ async fn run_datatrans_server(
                                                                                         "Oplus_MacConnect",
                                                                                         "Oplus_PcConnect",
                                                                                         "Oplus_Cast",
+                                                                                        "Oplus_ExpandCast",
                                                                                         "Oplus_HeySynergy_PCConnect_Relay",
                                                                                         "Oplus_HeySynergy_ApplicationRelay_00",
                                                                                         "MaterialFlowTopic",
@@ -1640,12 +1820,103 @@ async fn run_datatrans_server(
                                                                                     let _ = stream.write_all(&frame).await;
                                                                                     info!("  <- TX Oplus_Cast `accept_pc_control` ack ({}B)", frame.len());
                                                                                 }
+                                                                            } else if msg.payload_text().contains("Oplus_ExpandCast") {
+                                                                                let pt_txt = msg.payload_text();
+                                                                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pt_txt) {
+                                                                                    if let Some(p_str) = v.get("dbs_msg_payload").and_then(|x| x.as_str()) {
+                                                                                        if let Ok(kv) = serde_json::from_str::<serde_json::Value>(p_str) {
+                                                                                            if kv.get("key").and_then(|x| x.as_str()) == Some("ex_ability_sync") {
+                                                                                                if let Some(val_str) = kv.get("value").and_then(|x| x.as_str()) {
+                                                                                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(val_str) {
+                                                                                                        let cmd = val.get("msg_cmd").and_then(|x| x.as_str()).unwrap_or("");
+                                                                                                        info!("  -> ExpandCast RX msg_cmd={cmd}: {val}");
+                                                                                                        if cmd == "close_extend_window" || cmd == "onExStopped" {
+                                                                                                            if let Some(mut sess) = expand_session.take() {
+                                                                                                                sess.stop();
+                                                                                                                info!("  ExpandCast stopped by phone ({cmd})");
+                                                                                                            }
+                                                                                                        }
+                                                                                                        if cmd == "android_device_info" {
+                                                                                                            if let Some(body_str) = val.get("msg_body").and_then(|x| x.as_str()) {
+                                                                                                                if let Ok(body) = serde_json::from_str::<serde_json::Value>(body_str) {
+                                                                                                                    let w = body.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                                                                                                                    let h = body.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                                                                                                                    if let Some(sess) = expand_session.as_ref() {
+                                                                                                                        if w > 0 && h > 0 {
+                                                                                                                            sess.set_peer_size(w, h);
+                                                                                                                        }
+                                                                                                                        let pc_id = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+                                                                                                                        let now_ms = std::time::SystemTime::now()
+                                                                                                                            .duration_since(std::time::UNIX_EPOCH)
+                                                                                                                            .map(|d| d.as_millis() as u64)
+                                                                                                                            .unwrap_or(1);
+                                                                                                                        let auth_json = sess.auth.to_json_string();
+                                                                                                                        let mode = sess.mode();
+                                                                                                                        let auth_ready = expand_cast::dbs_msg(
+                                                                                                                            pc_id,
+                                                                                                                            msg.local_src,
+                                                                                                                            "pc_auth_ready",
+                                                                                                                            serde_json::json!({
+                                                                                                                                "auth_data": auth_json,
+                                                                                                                                "auth_ready": true,
+                                                                                                                            }),
+                                                                                                                            now_ms,
+                                                                                                                        );
+                                                                                                                        let track = expand_cast::dbs_msg(
+                                                                                                                            pc_id,
+                                                                                                                            msg.local_src,
+                                                                                                                            "pc_general_track",
+                                                                                                                            serde_json::json!({
+                                                                                                                                "CaptureChannelInitFail": 0,
+                                                                                                                                "DualGpuMismatch": 0,
+                                                                                                                                "extMode": mode,
+                                                                                                                                "version": "17.20.3"
+                                                                                                                            }),
+                                                                                                                            now_ms + 1,
+                                                                                                                        );
+                                                                                                                        let audio_mode = expand_cast::dbs_msg(
+                                                                                                                            pc_id,
+                                                                                                                            msg.local_src,
+                                                                                                                            "pc_audio_mode",
+                                                                                                                            serde_json::json!("audio_output_pc"),
+                                                                                                                            now_ms + 2,
+                                                                                                                        );
+                                                                                                                        for (lbl, m) in [
+                                                                                                                            ("pc_auth_ready", auth_ready),
+                                                                                                                            ("pc_general_track", track),
+                                                                                                                            ("pc_audio_mode", audio_mode),
+                                                                                                                        ] {
+                                                                                                                            if let Ok(enc) = cipher.encrypt_frame(&m.encode()) {
+                                                                                                                                let frame = oaf::frame_tl_data(
+                                                                                                                                    oaf::session_id::DATABUS_8,
+                                                                                                                                    &enc,
+                                                                                                                                );
+                                                                                                                                let _ = stream.write_all(&frame).await;
+                                                                                                                                info!(
+                                                                                                                                    "  <- TX Oplus_ExpandCast `{lbl}` ({}B)",
+                                                                                                                                    frame.len()
+                                                                                                                                );
+                                                                                                                            }
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
                                                                             } else if msg.payload_text().contains("close_all_window") {
                                                                                 let drained: Vec<_> = cast_servers.drain().map(|(_, v)| v).collect();
                                                                                 pending_unlock_screen_off = false;
                                                                                 info!("  -> Phone ended all casts (close_all_window) — stopping {} Odmf server(s)", drained.len());
                                                                                 for srv in drained {
                                                                                     srv.stop();
+                                                                                }
+                                                                                if let Some(mut exp) = expand_session.take() {
+                                                                                    exp.stop();
                                                                                 }
                                                                             } else if msg.payload_text().contains("cast_disconnect")
                                                                                 || msg.payload_text().contains("stop_mirage_cast")
@@ -2105,15 +2376,26 @@ fn parse_sdp_header(text: &str, key: &str) -> Option<String> {
     })
 }
 
-fn build_lan_sdp_packet(method: &str, pc_name: &str, account_digest: &str) -> String {
+fn build_lan_sdp_packet(
+    method: &str,
+    pc_name: &str,
+    account_digest: &str,
+    virtual_ip: &str,
+    target_pdid: Option<&str>,
+) -> String {
     let ad = if account_digest.is_empty() {
         "000000"
     } else {
         account_digest
     };
-    format!(
-        "{method} * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nNS: scp.device\r\nDSP: 10151\r\nCSP: 10152\r\nDMS: 0\r\nPDID: 001122334455\r\nAD: {ad}\r\nDT: 11\r\nDN: {pc_name}\r\n\r\n"
-    )
+    let mut pkt = format!(
+        "{method} * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nNS: scp.device\r\nDSP: 10151\r\nCSP: 10152\r\nDMS: 0\r\nPDID: 001122334455\r\nAD: {ad}\r\nDT: 6\r\nDN: {pc_name}\r\nSWH: 1\r\n"
+    );
+    if let Some(dlt) = target_pdid.filter(|s| s.len() == 12) {
+        pkt.push_str(&format!("DLT: {dlt}\r\n"));
+    }
+    pkt.push_str(&format!("VIRTUAL_IP: {virtual_ip}\r\nNSDATA: \r\n\r\n"));
+    pkt
 }
 
 async fn handle_tcp_probe(
@@ -2123,6 +2405,7 @@ async fn handle_tcp_probe(
     device_store: SharedStore,
     discovery_reg: discovery::SharedDiscovery,
     databus_tx: tokio::sync::broadcast::Sender<String>,
+    virtual_ip: String,
 ) {
     let mut buf = vec![0u8; 4096];
     match tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut buf)).await {
@@ -2143,6 +2426,7 @@ async fn handle_tcp_probe(
                     let mut st = device_store.write().await;
                     let _ = st.update_lan_hint(&pdid, &peer.ip().to_string(), &peer_ad);
                 }
+                update_qr_account_digest(&peer_ad);
                 let dn = parse_sdp_header(&text, "DN");
                 let csp = parse_sdp_header(&text, "CSP").and_then(|v| v.parse::<u16>().ok());
                 let dt = parse_sdp_header(&text, "DT").and_then(|v| v.parse::<u8>().ok());
@@ -2169,7 +2453,7 @@ async fn handle_tcp_probe(
                 None
             };
             if let Some(reply_method) = method {
-                let reply = build_lan_sdp_packet(reply_method, &pc_name, &peer_ad);
+                let reply = build_lan_sdp_packet(reply_method, &pc_name, &peer_ad, &virtual_ip, None);
                 info!("  <- TX TCP Probe {reply_method} ({}B) to {peer}", reply.len());
                 let _ = stream.write_all(reply.as_bytes()).await;
                 let _ = stream.shutdown().await;
@@ -2188,12 +2472,19 @@ async fn run_udp_lansdp_and_senseless(
     is_connected: Arc<AtomicBool>,
     discovery_reg: discovery::SharedDiscovery,
     databus_tx: tokio::sync::broadcast::Sender<String>,
+    virtual_ip: String,
 ) -> anyhow::Result<()> {
     let sock = UdpSocket::bind(("0.0.0.0", port)).await?;
     let mcast_addr: std::net::Ipv4Addr = "239.255.255.250".parse()?;
     let _ = sock.join_multicast_v4(mcast_addr, std::net::Ipv4Addr::UNSPECIFIED);
     let _ = sock.set_multicast_loop_v4(false);
-    info!("LanSdp UDP multicast listener bound on 0.0.0.0:{port} (group 239.255.255.250)");
+    // Phone only accepts UDP ANNOUNCE/SENSELESS whose source port is DSP (10151).
+    let send_sock = UdpSocket::bind(("0.0.0.0", 10151u16)).await?;
+    let _ = send_sock.set_multicast_loop_v4(false);
+    let _ = send_sock.set_broadcast(true);
+    info!(
+        "LanSdp UDP multicast listener bound on 0.0.0.0:{port} (group 239.255.255.250), ANNOUNCE source port 10151 (VIRTUAL_IP={virtual_ip})"
+    );
 
     let mut rx_buf = [0u8; 4096];
     let mut beacon_tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -2212,6 +2503,7 @@ async fn run_udp_lansdp_and_senseless(
                             let mut st = device_store.write().await;
                             let _ = st.update_lan_hint(&pdid, &peer.ip().to_string(), &peer_ad);
                         }
+                        update_qr_account_digest(&peer_ad);
                         let dn = parse_sdp_header(&text, "DN");
                         let csp = parse_sdp_header(&text, "CSP").and_then(|v| v.parse::<u16>().ok());
                         let dt = parse_sdp_header(&text, "DT").and_then(|v| v.parse::<u8>().ok());
@@ -2232,13 +2524,20 @@ async fn run_udp_lansdp_and_senseless(
                         Some("SENSELESS-ACK")
                     } else if text.starts_with("QUERY ") {
                         Some("ANNOUNCE")
+                    } else if text.starts_with("SENSELESS-ACK ") {
+                        info!(
+                            "LanSdp UDP RX SENSELESS-ACK from {peer}: PDID={:?} AD={:?}",
+                            parse_sdp_header(&text, "PDID"),
+                            parse_sdp_header(&text, "AD")
+                        );
+                        None
                     } else {
                         None
                     };
                     if let Some(rm) = reply_method {
-                        let reply = build_lan_sdp_packet(rm, &pc_name, &peer_ad);
-                        info!("LanSdp UDP RX from {peer} -> TX {rm}");
-                        let _ = sock.send_to(reply.as_bytes(), peer).await;
+                        let reply = build_lan_sdp_packet(rm, &pc_name, &peer_ad, &virtual_ip, None);
+                        info!("LanSdp UDP RX from {peer} -> TX {rm} (src 10151)");
+                        let _ = send_sock.send_to(reply.as_bytes(), peer).await;
                     }
                 }
             }
@@ -2246,41 +2545,30 @@ async fn run_udp_lansdp_and_senseless(
                 if is_connected.load(Ordering::SeqCst) || !ble_adv::is_auto_connect_enabled() {
                     continue;
                 }
-                let peers: Vec<(String, String)> = {
+                let peers: Vec<(String, String, String)> = {
                     let st = device_store.read().await;
                     st.devices
                         .values()
-                        .map(|d| (d.last_ip.clone(), d.account_digest.clone()))
+                        .map(|d| (d.last_ip.clone(), d.account_digest.clone(), d.device_id.clone()))
                         .collect()
                 };
                 if peers.is_empty() {
                     continue;
                 }
-                for (ip, ad) in peers {
-                    let pkt = build_lan_sdp_packet("SENSELESS", &pc_name, &ad);
-                    // 1) Multicast SENSELESS
-                    let _ = sock.send_to(pkt.as_bytes(), (mcast_addr, port)).await;
-                    // 2) Directed UDP SENSELESS to phone's SDP/DSP ports (10150 & 10151)
-                    if !ip.is_empty() {
-                        let _ = sock.send_to(pkt.as_bytes(), format!("{ip}:10150")).await;
-                        let _ = sock.send_to(pkt.as_bytes(), format!("{ip}:10151")).await;
-                        // 3) Directed TCP SENSELESS probe to phone's SDP port (10150/10151)
-                        let ip_c = ip.clone();
-                        let pkt_c = pkt.clone();
-                        tokio::spawn(async move {
-                            for target_port in [10150u16, 10151u16] {
-                                if let Ok(Ok(mut s)) = tokio::time::timeout(
-                                    std::time::Duration::from_millis(600),
-                                    TcpStream::connect((ip_c.as_str(), target_port)),
-                                )
-                                .await
-                                {
-                                    let _ = s.write_all(pkt_c.as_bytes()).await;
-                                    let _ = s.flush().await;
-                                    break;
-                                }
-                            }
-                        });
+                for (ip, ad, pdid) in peers {
+                    let pkt = build_lan_sdp_packet("SENSELESS", &pc_name, &ad, &virtual_ip, Some(&pdid));
+                    let announce = build_lan_sdp_packet("ANNOUNCE", &pc_name, &ad, &virtual_ip, Some(&pdid));
+                    // 1) Multicast ANNOUNCE + SENSELESS (source port must be DSP=10151)
+                    let _ = send_sock.send_to(announce.as_bytes(), (mcast_addr, port)).await;
+                    let _ = send_sock.send_to(pkt.as_bytes(), (mcast_addr, port)).await;
+                    // 2) Directed UDP ANNOUNCE + SENSELESS to phone's SDP port
+                    if !ip.is_empty() && !ip.starts_with("172.31.") {
+                        let _ = send_sock
+                            .send_to(announce.as_bytes(), format!("{ip}:10150"))
+                            .await;
+                        let _ = send_sock
+                            .send_to(pkt.as_bytes(), format!("{ip}:10150"))
+                            .await;
                     }
                 }
             }
@@ -2288,22 +2576,33 @@ async fn run_udp_lansdp_and_senseless(
     }
 }
 
-/// Read a single SCP frame from a TCP stream (with a 5-second timeout).
-async fn read_one_scp_frame(stream: &mut TcpStream, rx_buf: &mut Vec<u8>) -> anyhow::Result<scp::ScpFrame> {
+/// Read a single SCP frame from a TCP stream (with a configurable timeout).
+async fn read_one_scp_frame_timeout(
+    stream: &mut TcpStream,
+    rx_buf: &mut Vec<u8>,
+    timeout_secs: u64,
+) -> anyhow::Result<scp::ScpFrame> {
     let mut tmp = [0u8; 4096];
     loop {
         if let Some((frame, consumed)) = scp::ScpFrame::parse(rx_buf) {
             rx_buf.drain(..consumed);
             return Ok(frame);
         }
-        let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut tmp))
-            .await
-            .map_err(|_| anyhow::anyhow!("SCP client read timeout"))??;
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            stream.read(&mut tmp),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("SCP client read timeout"))??;
         if n == 0 {
             anyhow::bail!("SCP peer closed connection");
         }
         rx_buf.extend_from_slice(&tmp[..n]);
     }
+}
+
+async fn read_one_scp_frame(stream: &mut TcpStream, rx_buf: &mut Vec<u8>) -> anyhow::Result<scp::ScpFrame> {
+    read_one_scp_frame_timeout(stream, rx_buf, 10).await
 }
 
 /// Outbound PC -> Phone SCP auto-reconnect (`<phone_ip>:10152`) matching `O+Connect Service`'s
@@ -2337,7 +2636,7 @@ async fn connect_to_phone_scp(
         channel_name: "active_connection".to_string(),
         package_name: "com.heytap.accessory".to_string(),
         field4: String::new(),
-        field5: String::new(),
+        field5: r#"{"ptcVersion":"171010015","opMultiConnectSupported":true}"#.to_string(),
     };
     let hello_wrap = scp::ScpWrapData {
         msg_type: scp::msg_type::HELLO,
@@ -2376,6 +2675,10 @@ async fn connect_to_phone_scp(
         active_trigger_mode: 1,
         model_id: "93CA67".to_string(),
         link_type: 1,
+        open_connection_mode: std::env::var("OPLUS_OPEN_CONN_MODE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
     };
     let sync_wrap = scp::ScpWrapData {
         msg_type: scp::msg_type::SYNC,
@@ -2510,7 +2813,7 @@ async fn connect_to_phone_scp(
     stream.write_all(&interact_frame.encode()).await?;
     info!("SCP Auto-Reconnect: -> TX 'interact hello'");
 
-    let f_act = read_one_scp_frame(&mut stream, &mut rx_buf).await?;
+    let f_act = read_one_scp_frame_timeout(&mut stream, &mut rx_buf, 25).await?;
     if (f_act.b1 & 0x08) != 0 {
         let (pt_act, _) = keys.decrypt_scp(&f_act.payload)?;
         let txt = String::from_utf8_lossy(&pt_act);
@@ -2532,8 +2835,15 @@ async fn connect_to_phone_scp(
     Ok(())
 }
 
-/// Background auto-reconnect task: periodically attempts outbound SCP `reconnect interact hello`
-/// when disconnected and a paired device is known.
+/// Background auto-reconnect task.
+///
+/// ColorOS `LanServerImpl` unconditionally shows a 20-second confirmation popup
+/// (`DeviceConnectDialogActivity`) whenever a PC dials `<phone>:10152` with `ScpKeyType::UKEY2`
+/// (silent PC-initiated accept on ColorOS requires OPPO's proprietary cloud-account `OOBKEY`).
+/// Therefore background outbound dialing is disabled by default to avoid popup spam on the phone;
+/// LAN SDP announcements keep the PC visible for zero-popup phone-initiated reconnects, and
+/// explicit user-triggered `connect` commands still work on demand. Set `OPLUS_AUTO_DIAL_PROMPT=1`
+/// to opt back into periodic outbound UKEY2 dialing.
 async fn run_auto_reconnect_loop(
     scp_port: u16,
     pc_name: String,
@@ -2542,11 +2852,32 @@ async fn run_auto_reconnect_loop(
     is_connected: Arc<AtomicBool>,
     connect_coord: Arc<discovery::ConnectCoordinator>,
 ) {
+    let auto_dial = std::env::var("OPLUS_AUTO_DIAL_PROMPT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !auto_dial {
+        info!("Auto-Reconnect: background outbound UKEY2 dial disabled by default to avoid phone confirmation popups (tap PC on phone for zero-popup reconnect, or click Connect in UI; set OPLUS_AUTO_DIAL_PROMPT=1 to opt in)");
+        return;
+    }
+
     // Wait briefly for listeners to come up
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let mut backoff_secs = 8u64;
     loop {
         if !is_connected.load(Ordering::SeqCst) && ble_adv::is_auto_connect_enabled() {
+            // PC-initiated SCP always shows a confirmation prompt on ColorOS. Give the
+            // phone a window to discover our SDP/BLE announcements and dial in silently
+            // before falling back to an outbound prompt-triggering connection.
+            for _ in 0..240 {
+                if is_connected.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            if is_connected.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                continue;
+            }
             let devs: Vec<store::PairedDevice> = {
                 let st = device_store.read().await;
                 st.devices.values().cloned().collect()
@@ -2678,6 +3009,57 @@ fn enable_tcp_keepalive(stream: &TcpStream) {
     }
 }
 
+fn detect_local_lan_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()? {
+        std::net::SocketAddr::V4(a) => Some(a.ip().to_string()),
+        _ => None,
+    }
+}
+
+fn read_saved_account_json() -> Option<serde_json::Value> {
+    let home = std::env::var("HOME").ok()?;
+    let raw = std::fs::read_to_string(
+        std::path::Path::new(&home)
+            .join(".config")
+            .join("oplus-connect-linux")
+            .join("account.json"),
+    )
+    .ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn qr_base_url_for_account() -> &'static str {
+    if let Some(acc) = read_saved_account_json() {
+        let brand = acc.get("brand").and_then(|x| x.as_str()).unwrap_or("");
+        let country = acc.get("country").and_then(|x| x.as_str()).unwrap_or("");
+        if brand == "OppoChina" || country.eq_ignore_ascii_case("CN") {
+            return "https://pc-assistant-cn.allawnfs.com/h5/index.html";
+        }
+        return "https://pc-assistant-sg.allawnofs.com/h5/index.html";
+    }
+    qr::DEFAULT_QR_BASE_URL
+}
+
+fn update_qr_account_digest(ad: &str) {
+    if ad.len() != 6 || !ad.chars().all(|c| c.is_ascii_hexdigit()) {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string("/tmp/oplus-connectd-qr.json") else {
+        return;
+    };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    if let Some(lan) = v.get_mut("lan_connect").and_then(|x| x.as_object_mut()) {
+        lan.insert("acc".into(), serde_json::Value::String(ad.to_uppercase()));
+        if let Ok(json) = serde_json::to_string(&v) {
+            let _ = std::fs::write("/tmp/oplus-connectd-qr.json", json);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -2697,16 +3079,29 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let local_ip = if !args.ip.is_empty() {
+        args.ip.clone()
+    } else {
+        detect_local_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string())
+    };
+    let account_digest = read_saved_account_json()
+        .and_then(|acc| {
+            acc.get("account_digest")
+                .and_then(|x| x.as_str())
+                .map(|d| d.to_uppercase())
+        })
+        .filter(|d| d.len() == 6 && d.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or_else(|| "000000".to_string());
     let qr_payload = qr::LanConnectQr {
         lan_connect: qr::QrInfo {
-            addr: format!("{}:{}", args.ip, args.scp_port),
+            addr: format!("{}:{}", local_ip, args.scp_port),
             ssid: args.ssid.clone(),
             dvd: "001122334455".to_string(),
             d_type: args.d_type,
             name: args.name.clone(),
             model: "93CA67".to_string(),
             ver: args.ver,
-            acc: "000000".to_string(),
+            acc: account_digest,
             cp: "mac".to_string(),
             lang: "en-US".to_string(),
         },
@@ -2716,7 +3111,12 @@ async fn main() -> anyhow::Result<()> {
     if let Ok(qr_json) = serde_json::to_string(&qr_payload) {
         let _ = std::fs::write("/tmp/oplus-connectd-qr.json", qr_json);
     }
-    let url = qr_payload.build_url(&args.base_url);
+    let base_url = if !args.base_url.is_empty() {
+        args.base_url.as_str()
+    } else {
+        qr_base_url_for_account()
+    };
+    let url = qr_payload.build_url(base_url);
     println!("\n=== O+ Connect Linux QR Payload ===\n{url}\n");
     match qr::render_terminal_qr(&url) {
         Ok(rendered) => println!("{rendered}\n"),
@@ -2871,9 +3271,10 @@ async fn main() -> anyhow::Result<()> {
         let disc_eng = discovery_reg.clone();
         let tx_eng = databus_rx_tx.clone();
         let st_eng = device_store.clone();
+        let conn_eng = is_connected.clone();
         let scp_p = args.scp_port;
         tokio::spawn(async move {
-            discovery::run_discovery_engine(disc_eng, tx_eng, st_eng, scp_p).await;
+            discovery::run_discovery_engine(disc_eng, tx_eng, st_eng, scp_p, conn_eng).await;
         });
     }
 
@@ -3008,6 +3409,7 @@ async fn main() -> anyhow::Result<()> {
     let store_probe = device_store.clone();
     let disc_probe = discovery_reg.clone();
     let tx_probe = databus_rx_tx.clone();
+    let probe_ip = local_ip.clone();
     tokio::spawn(async move {
         match TcpListener::bind(("0.0.0.0", probe_port)).await {
             Ok(listener) => {
@@ -3022,6 +3424,7 @@ async fn main() -> anyhow::Result<()> {
                             store_probe.clone(),
                             disc_probe.clone(),
                             tx_probe.clone(),
+                            probe_ip.clone(),
                         ));
                     }
                 }
@@ -3036,6 +3439,7 @@ async fn main() -> anyhow::Result<()> {
     let conn_udp = is_connected.clone();
     let disc_udp = discovery_reg.clone();
     let tx_udp = databus_rx_tx.clone();
+    let udp_ip = local_ip.clone();
     tokio::spawn(async move {
         if let Err(e) = run_udp_lansdp_and_senseless(
             udp_port,
@@ -3044,6 +3448,7 @@ async fn main() -> anyhow::Result<()> {
             conn_udp,
             disc_udp,
             tx_udp,
+            udp_ip,
         )
         .await
         {

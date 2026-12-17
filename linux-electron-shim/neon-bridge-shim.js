@@ -867,7 +867,7 @@ function launchMirrorWindow(pkg, title) {
   const usedCids = new Set(Array.from(activeMirrorProcs).map((e) => e.cid));
   let cid = 0;
   while (usedCids.has(cid)) cid++;
-  const winTitle = title || targetPkg || "Phone Screen";
+  const winTitle = title || targetPkg || "Màn hình điện thoại";
   if (fs.existsSync(uiBin)) {
     console.log(`[cast-ipc] Launching floating mirror window: ${uiBin} cid=${cid} title=${JSON.stringify(winTitle)} pkg=${targetPkg || "(full screen)"}`);
     const proc = spawn(uiBin, [], {
@@ -944,7 +944,7 @@ function startCastIpcServer() {
             parsed.applicationName ||
             parsed.app_name ||
             parsed.appName ||
-            (!pkg ? (parsed.phone_name || parsed.phoneName || "Phone Screen") : "");
+            (!pkg ? (parsed.phone_name || parsed.phoneName || "Màn hình điện thoại") : "");
           if (parsed.audio_output_source === 1) audioMode = "phone";
           else if (parsed.audio_output_source === 2) audioMode = "both";
           else if (parsed.audio_output_source === 0) audioMode = "pc";
@@ -991,7 +991,7 @@ function startCastIpcServer() {
         console.log("[cast-ipc] /change_theme:", decodedParams || body);
       } else if (pathname === "/start_gamecast_setting") {
         console.log("[cast-ipc] /start_gamecast_setting -> Game Keymap toggle is in the cast window top bar");
-        spawn("notify-send", ["O+ Connect", "Use the gamepad icon in the cast window top bar for WASD + Space/J/K/L keymap"], {
+        spawn("notify-send", ["O+ Connect", "Dùng biểu tượng tay cầm trên thanh tiêu đề cửa sổ để bật bàn phím WASD + Space/J/K/L"], {
           stdio: "ignore",
           detached: true,
         }).unref();
@@ -1540,7 +1540,7 @@ const baseBridge = {
       clearInterval(entry.timer);
       activeOshareTasks.delete(String(taskId));
       if (typeof entry.stateCb === "function") {
-        try { entry.stateCb(taskId, "TASK_CANCELLED", "Cancelled by user", ""); } catch (_) {}
+        try { entry.stateCb(taskId, "TASK_CANCELLED", "Người dùng đã hủy", ""); } catch (_) {}
       }
     }
     return 0;
@@ -1555,7 +1555,7 @@ const baseBridge = {
     for (const [tid, entry] of activeOshareTasks.entries()) {
       clearInterval(entry.timer);
       if (typeof entry.stateCb === "function") {
-        try { entry.stateCb(tid, "TASK_CANCELLED", "Cancelled by user", ""); } catch (_) {}
+        try { entry.stateCb(tid, "TASK_CANCELLED", "Người dùng đã hủy", ""); } catch (_) {}
       }
       activeOshareTasks.delete(tid);
     }
@@ -1634,7 +1634,7 @@ const baseBridge = {
     }
 
     if (normalized.length === 0) {
-      if (typeof stateCb === "function") stateCb(taskId, "TASK_FAILED", "No valid local files to upload", "");
+      if (typeof stateCb === "function") stateCb(taskId, "TASK_FAILED", "Không có tệp cục bộ hợp lệ để tải lên", "");
       return -1;
     }
 
@@ -1674,7 +1674,7 @@ const baseBridge = {
       if (tail.includes("`put` failed:")) {
         clearInterval(timer);
         if (typeof stateCb === "function") {
-          stateCb(taskId, "TASK_FAILED", "Upload failed on daemon", "");
+          stateCb(taskId, "TASK_FAILED", "Tải lên thất bại trên daemon", "");
         }
         return;
       }
@@ -1708,7 +1708,7 @@ const baseBridge = {
       } else if (Date.now() - startTime > 300000) {
         clearInterval(timer);
         if (typeof stateCb === "function") {
-          stateCb(taskId, "TASK_FAILED", "Upload timeout", "");
+          stateCb(taskId, "TASK_FAILED", "Tải lên quá thời gian chờ", "");
         }
       }
     }, 250);
@@ -1795,7 +1795,7 @@ const baseBridge = {
         clearInterval(timer);
         unregisterOshareTimer(taskId);
         if (typeof stateCb === "function") {
-          stateCb(taskId, "TASK_FAILED", "Download timeout", "");
+          stateCb(taskId, "TASK_FAILED", "Tải xuống quá thời gian chờ", "");
         }
       }
     }, 200);
@@ -1916,7 +1916,7 @@ const baseBridge = {
         const quoted = paths.map((p) => `"${String(p).replace(/"/g, '\\"')}"`).join(" ");
         sendDaemonCmd(`get ${quoted}`);
         console.log("[neon-shim] DragFileFromMobile -> queued OShare get:", paths);
-        spawn("notify-send", ["O+ Connect", `Pulling ${paths.length} dragged file(s) from phone...`], {
+        spawn("notify-send", ["O+ Connect", `Đang lấy ${paths.length} tệp kéo từ điện thoại...`], {
           stdio: "ignore",
           detached: true,
         }).unref();

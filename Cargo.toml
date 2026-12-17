@@ -1,3 +1,6 @@
 [workspace]
-members = ["crates/oplus-connectd", "crates/oplus-connect-ui"]
+members = ["crates/oplus-connectd", "crates/oplus-connect-ui", "crates/oplus-send"]
 resolver = "2"
+
+[patch.crates-io]
+gpui-macros = { path = "third_party/gpui-macros" }

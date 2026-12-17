@@ -236,6 +236,7 @@ impl NotificationManager {
                 }
             }
         }
+        self.dump_state().await;
     }
 
 /// Read `(sync_notifications_enabled, hide_notification_details)` live from Electron's `config.json`.
@@ -474,6 +475,25 @@ fn read_electron_notif_prefs() -> (bool, bool) {
         if let Some(id) = dbus_id_opt {
             info!("Phone dismissed notification key={key:?} -> closing Linux D-Bus id={id}");
             self.dbus_close(id).await;
+        }
+    }
+
+    pub async fn dump_state(&self) {
+        let list = self.list_active().await;
+        let arr: Vec<serde_json::Value> = list
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "id": n.dbus_id,
+                    "key": n.android_key,
+                    "app": n.app_label,
+                    "title": n.title,
+                    "body": n.body,
+                })
+            })
+            .collect();
+        if let Ok(json) = serde_json::to_string(&arr) {
+            let _ = std::fs::write("/tmp/oplus-connectd-notifs.json", json);
         }
     }
 

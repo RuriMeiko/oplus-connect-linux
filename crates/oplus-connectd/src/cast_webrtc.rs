@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::process::Command;
@@ -26,7 +27,7 @@ use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndicat
 use webrtc::rtp::codecs::h264::H264Packet;
 use webrtc::rtp::packetizer::Depacketizer;
 use webrtc::rtp_transceiver::rtp_codec::{
-    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::rtp_transceiver::{RTCPFeedback, RTCRtpTransceiverInit};
@@ -659,51 +660,64 @@ impl OdmfWebRtcSession {
     ) -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut m = MediaEngine::default();
-        if is_audio {
-            m.register_codec(
-                RTCRtpCodecParameters {
-                    capability: RTCRtpCodecCapability {
-                        mime_type: MIME_TYPE_OPUS.to_owned(),
-                        clock_rate: 48000,
-                        channels: 2,
-                        sdp_fmtp_line: "minptime=10;useinbandfec=0".to_owned(),
-                        rtcp_feedback: vec![],
-                    },
-                    payload_type: 111,
-                    ..Default::default()
+        // Official O+ Connect offers both a video and an audio section on each ODMF
+        // connection; the phone answers one active and the other `inactive`.
+        m.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_H264.to_owned(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line:
+                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                            .to_owned(),
+                    rtcp_feedback: vec![
+                        RTCPFeedback {
+                            typ: "nack".to_owned(),
+                            parameter: "".to_owned(),
+                        },
+                        RTCPFeedback {
+                            typ: "nack".to_owned(),
+                            parameter: "pli".to_owned(),
+                        },
+                        RTCPFeedback {
+                            typ: "ccm".to_owned(),
+                            parameter: "fir".to_owned(),
+                        },
+                    ],
                 },
-                RTPCodecType::Audio,
-            )?;
-        } else {
-            m.register_codec(
-                RTCRtpCodecParameters {
-                    capability: RTCRtpCodecCapability {
-                        mime_type: MIME_TYPE_H264.to_owned(),
-                        clock_rate: 90000,
-                        channels: 0,
-                        sdp_fmtp_line:
-                            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                                .to_owned(),
-                        rtcp_feedback: vec![
-                            RTCPFeedback {
-                                typ: "nack".to_owned(),
-                                parameter: "".to_owned(),
-                            },
-                            RTCPFeedback {
-                                typ: "nack".to_owned(),
-                                parameter: "pli".to_owned(),
-                            },
-                            RTCPFeedback {
-                                typ: "ccm".to_owned(),
-                                parameter: "fir".to_owned(),
-                            },
-                        ],
-                    },
-                    payload_type: 96,
-                    ..Default::default()
+                payload_type: 96,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
+        )?;
+        m.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_OPUS.to_owned(),
+                    clock_rate: 48000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;sr=48000;stereo=1;useinbandfec=0".to_owned(),
+                    rtcp_feedback: vec![],
                 },
-                RTPCodecType::Video,
-            )?;
+                payload_type: 111,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )?;
+        // Official O+ Connect advertises these header extensions on its audio section;
+        // the phone's native Opus sender expects them during SDP negotiation.
+        for uri in [
+            "urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+            "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
+            "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time",
+            "http://www.webrtc.org/experiments/rtp-hdrext/odmf-audio-timing",
+            "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+            "urn:ietf:params:rtp-hdrext:sdes:mid",
+        ] {
+            let capability = RTCRtpHeaderExtensionCapability { uri: uri.to_owned() };
+            m.register_header_extension(capability.clone(), RTPCodecType::Audio, None)?;
+            m.register_header_extension(capability, RTPCodecType::Video, None)?;
         }
 
         let mut registry = Registry::new();
@@ -717,23 +731,20 @@ impl OdmfWebRtcSession {
         let config = RTCConfiguration::default();
         let pc = Arc::new(api.new_peer_connection(config).await?);
 
-        let kind = if is_audio {
-            RTPCodecType::Audio
-        } else {
-            RTPCodecType::Video
-        };
-        pc.add_transceiver_from_kind(
-            kind,
-            Some(RTCRtpTransceiverInit {
-                direction: if is_audio {
-                    RTCRtpTransceiverDirection::Sendrecv
-                } else {
-                    RTCRtpTransceiverDirection::Recvonly
-                },
-                send_encodings: vec![],
-            }),
-        )
-        .await?;
+        // Both media connections are receive-only from the PC sink's perspective:
+        // video comes from the phone's capture and audio from its playback capture.
+        // Matching ODMF's `PeerConnectionClient::AddAudioTrack`/`AddVideoTrack`
+        // (`kRecvOnly`) is required for the phone's audio sender to start streaming.
+        for kind in [RTPCodecType::Video, RTPCodecType::Audio] {
+            pc.add_transceiver_from_kind(
+                kind,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: vec![],
+                }),
+            )
+            .await?;
+        }
 
         let dc = pc.create_data_channel("OdmfDataChannel", None).await?;
         let dc_wake = Arc::downgrade(&dc);
@@ -924,7 +935,13 @@ impl OdmfWebRtcSession {
 
                     let mut depkt = H264Packet::default();
                     let mut pkt_count: u64 = 0;
+                    let mut raw_pkts: u64 = 0;
                     let mut total_bytes: u64 = 0;
+                    let mut last_seq: Option<u16> = None;
+                    let mut dropped_pkts: u64 = 0;
+                    let mut depkt_errors: u64 = 0;
+                    let mut last_pli = Instant::now() - Duration::from_secs(1);
+                    let pc_loss = pc_w.clone();
                     loop {
                         tokio::select! {
                             _ = stop_rx.changed() => {
@@ -934,13 +951,68 @@ impl OdmfWebRtcSession {
                             res = track.read_rtp() => {
                                 match res {
                                     Ok((rtp_pkt, _)) => {
-                                        if let Ok(nal) = depkt.depacketize(&rtp_pkt.payload) {
-                                            if !nal.is_empty() {
+                                        raw_pkts += 1;
+                                        if raw_pkts == 1 || raw_pkts % 300 == 0 {
+                                            info!(
+                                                "  WebRTC H.264 RTP: raw={raw_pkts}, nals={pkt_count}, bytes={total_bytes}, lost={dropped_pkts}, err={depkt_errors}, seq={}, subs={}",
+                                                rtp_pkt.header.sequence_number,
+                                                nal_tx.receiver_count()
+                                            );
+                                        }
+                                        let seq = rtp_pkt.header.sequence_number;
+                                        let mut gap = false;
+                                        if let Some(prev) = last_seq {
+                                            // Signed delta handles 16-bit RTP sequence wrap.
+                                            let diff = seq.wrapping_sub(prev) as i16;
+                                            if diff == 0 {
+                                                continue;
+                                            }
+                                            if diff < 0 {
+                                                // Late/retransmitted packet arriving after newer RTP packets.
+                                                // Feeding it now would corrupt the H264 depacketizer;
+                                                // drop it and let the PLI path recover the frame.
+                                                dropped_pkts += 1;
+                                                continue;
+                                            }
+                                            if diff > 1 {
+                                                dropped_pkts += (diff - 1) as u64;
+                                                gap = true;
+                                            }
+                                        }
+                                        last_seq = Some(seq);
+                                        let payload = &rtp_pkt.payload;
+                                        let is_fua_start = payload.len() >= 2
+                                            && (payload[0] & 0x1f) == 28
+                                            && (payload[1] & 0x80) != 0;
+                                        if is_fua_start || gap {
+                                            // `H264Packet` keeps a FU-A assembly buffer. A lost
+                                            // fragment leaves it stale, so start every FU-A (and
+                                            // every packet after a sequence gap) with a clean buffer.
+                                            depkt = H264Packet::default();
+                                        }
+                                        if gap && last_pli.elapsed() >= Duration::from_millis(400) {
+                                            last_pli = Instant::now();
+                                            if let Some(pc_s) = pc_loss.upgrade() {
+                                                let _ = pc_s
+                                                    .write_rtcp(&[Box::new(PictureLossIndication {
+                                                        sender_ssrc: 0,
+                                                        media_ssrc: ssrc,
+                                                    })])
+                                                    .await;
+                                            }
+                                            if pkt_count % 300 != 0 {
+                                                info!(
+                                                    "  H.264 RTP gap -> PLI requested (lost_total={dropped_pkts}, last_seq={seq})"
+                                                );
+                                            }
+                                        }
+                                        match depkt.depacketize(payload) {
+                                            Ok(nal) if !nal.is_empty() => {
                                                 pkt_count += 1;
                                                 total_bytes += nal.len() as u64;
                                                 if pkt_count == 1 || pkt_count % 300 == 0 {
                                                     info!(
-                                                        "  WebRTC H.264 RX: pkts={pkt_count}, bytes={total_bytes}, subscribers={}",
+                                                        "  WebRTC H.264 RX: pkts={pkt_count}, bytes={total_bytes}, lost={dropped_pkts}, subscribers={}",
                                                         nal_tx.receiver_count()
                                                     );
                                                 }
@@ -955,6 +1027,14 @@ impl OdmfWebRtcSession {
                                                     nal.to_vec()
                                                 };
                                                 let _ = nal_tx.send(out);
+                                            }
+                                            Ok(_) => {}
+                                            Err(e) => {
+                                                depkt_errors += 1;
+                                                if depkt_errors <= 3 {
+                                                    warn!("  WebRTC H.264 depacketize error (seq={seq}, len={}): {e}", payload.len());
+                                                }
+                                                depkt = H264Packet::default();
                                             }
                                         }
                                     }
@@ -973,6 +1053,10 @@ impl OdmfWebRtcSession {
                             "-q",
                             "fdsrc",
                             "!",
+                            // `rtpstreamdepay` (GstBaseParse) requires explicit RFC4571
+                            // stream caps; without this it aborts with "No caps set".
+                            "application/x-rtp-stream",
+                            "!",
                             "rtpstreamdepay",
                             "!",
                             &caps,
@@ -986,7 +1070,7 @@ impl OdmfWebRtcSession {
                         ])
                         .stdin(Stdio::piped())
                         .stdout(Stdio::null())
-                        .stderr(Stdio::null())
+                        .stderr(Stdio::piped())
                         .spawn()
                     {
                         Ok(c) => c,
@@ -995,6 +1079,23 @@ impl OdmfWebRtcSession {
                             return;
                         }
                     };
+                    if let Some(stderr) = child.stderr.take() {
+                        tokio::spawn(async move {
+                            let mut lines = BufReader::new(stderr).lines();
+                            let mut logged = 0usize;
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                if logged < 20
+                                    && (line.contains("ERROR")
+                                        || line.contains("WARN")
+                                        || line.contains("No caps")
+                                        || line.contains("not-negotiated"))
+                                {
+                                    warn!("  [gst-audio] {line}");
+                                    logged += 1;
+                                }
+                            }
+                        });
+                    }
                     let mut stdin = match child.stdin.take() {
                         Some(s) => s,
                         None => return,
@@ -1042,31 +1143,34 @@ impl OdmfWebRtcSession {
             let _ = pc_shutdown.close().await;
         });
 
-        // On video channel, send SET_PARAMETER via customBroadcast + subscribe to live RECONFIG resolution changes.
+        // Official PC sends `pc_codec` + SET_PARAMETER on both video and audio connections.
+        let pc_codec = json!({"cmd": "send", "codec": "H264", "type": "pc_codec"}).to_string();
+        let _ = odmf_tx.send(("send".to_string(), pc_codec, true));
+        let (raw_w, raw_h, init_fps) = *quality_preset_channel().borrow();
+        let (init_w, init_h) = if client_id > 0 && raw_w > 720 {
+            (720u32, 1600u32)
+        } else {
+            (raw_w, raw_h)
+        };
+        let cb_msg = json!({
+            "cmd": "customBroadcast",
+            "data": {
+                "COMMAND": "SET_PARAMETER",
+                "width": init_w,
+                "height": init_h,
+                "fps": init_fps,
+                "rotatesWithContent": true,
+                "foldRotatesWithContent": true,
+            },
+        })
+        .to_string();
+        let _ = odmf_tx.send(("customBroadcast".to_string(), cb_msg, true));
+
+        // On video channel, subscribe to live RECONFIG resolution changes.
         // Secondary app-cast windows (`client_id > 0`) are displayed as compact floating windows (~408x950),
         // so capping their requested scale to 720 (0.50x = 610x1356) keeps them 1.5x sharper than 1:1
         // while cutting phone encode, Wi-Fi bitrate, VA-API decode, and CPU/GPU load by ~4x in multi-window cast.
         if !is_audio {
-            let (raw_w, raw_h, init_fps) = *quality_preset_channel().borrow();
-            let (init_w, init_h) = if client_id > 0 && raw_w > 720 {
-                (720u32, 1600u32)
-            } else {
-                (raw_w, raw_h)
-            };
-            let cb_msg = json!({
-                "cmd": "customBroadcast",
-                "data": {
-                    "COMMAND": "SET_PARAMETER",
-                    "width": init_w,
-                    "height": init_h,
-                    "fps": init_fps,
-                    "rotatesWithContent": true,
-                    "foldRotatesWithContent": true,
-                },
-            })
-            .to_string();
-            let _ = odmf_tx.send(("customBroadcast".to_string(), cb_msg, true));
-
             let mut q_rx = quality_preset_channel().subscribe();
             let mut active_rx = audio_active_channel().subscribe();
             let tx_q = odmf_tx.clone();
@@ -1110,9 +1214,9 @@ impl OdmfWebRtcSession {
             });
         }
 
-        // Create SDP Offer and send via encrypted `send`
+        // Create SDP Offer and queue it BEFORE `set_local_description` so trickle ICE
+        // candidates emitted during local-description setup always follow the offer.
         let offer = pc.create_offer(None).await?;
-        pc.set_local_description(offer.clone()).await?;
         let offer_inner = json!({
             "type": "offer",
             "sdp": offer.sdp,
@@ -1125,6 +1229,7 @@ impl OdmfWebRtcSession {
         .to_string();
         let _ = odmf_tx.send(("send".to_string(), offer_outer, true));
         info!("  <- WebRTC (audio={is_audio}) queued SDP Offer ({}B)", offer.sdp.len());
+        pc.set_local_description(offer).await?;
 
         Ok(Self {
             pc,
@@ -1158,7 +1263,26 @@ impl OdmfWebRtcSession {
                     .and_then(|x| x.as_str())
                     .ok_or_else(|| anyhow!("missing sdp in answer"))?;
                 if self.is_audio {
-                    info!("  -> WebRTC (audio=true) FULL SDP Answer:\n{sdp}");
+                    let summary: Vec<&str> = sdp
+                        .lines()
+                        .map(|l| l.trim_end_matches('\r'))
+                        .filter(|l| {
+                            l.starts_with("m=")
+                                || l.starts_with("a=mid:")
+                                || l.starts_with("a=rtpmap:111")
+                                || l.starts_with("a=fmtp:111")
+                                || l.starts_with("a=extmap:")
+                                || matches!(
+                                    *l,
+                                    "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive"
+                                )
+                        })
+                        .collect();
+                    info!(
+                        "  -> WebRTC (audio=true) SDP Answer ({}B) media:\n{}",
+                        sdp.len(),
+                        summary.join("\n")
+                    );
                 } else {
                     info!("  -> WebRTC (audio=false) applying remote SDP Answer ({}B)", sdp.len());
                 }
@@ -1196,5 +1320,61 @@ impl OdmfWebRtcSession {
 
     pub async fn close(&self) {
         let _ = self.pc.close().await;
+    }
+}
+
+#[cfg(test)]
+mod offer_shape_tests {
+    use super::*;
+
+    async fn offer_for(is_audio: bool) -> String {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let session = OdmfWebRtcSession::start(is_audio, 0, tx, stop_rx)
+            .await
+            .expect("start session");
+        let sdp = loop {
+            let (cmd, msg, _) = rx.recv().await.expect("signaling event");
+            if cmd != "send" {
+                continue;
+            }
+            let outer: Value = serde_json::from_str(&msg).expect("outer json");
+            let Some(inner_str) = outer.get("msg").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let inner: Value = serde_json::from_str(inner_str).expect("inner json");
+            match inner["type"].as_str() {
+                Some("offer") => break inner["sdp"].as_str().unwrap().to_string(),
+                Some("candidate") => panic!("candidate queued before offer"),
+                _ => continue,
+            }
+        };
+        session.close().await;
+        sdp
+    }
+
+    fn section<'a>(sdp: &'a str, prefix: &str) -> Vec<&'a str> {
+        let start = sdp.find(prefix).expect("section");
+        let rest = &sdp[start..];
+        let end = rest[1..].find("\r\nm=").map(|i| i + 1).unwrap_or(rest.len());
+        rest[..end].lines().collect()
+    }
+
+    #[tokio::test]
+    async fn both_connections_offer_video_and_audio_recvonly() {
+        for is_audio in [false, true] {
+            let sdp = offer_for(is_audio).await;
+            let video = section(&sdp, "\r\nm=video");
+            assert!(video.iter().any(|l| l.trim() == "a=recvonly"), "video recvonly: {video:?}");
+            let audio = section(&sdp, "\r\nm=audio");
+            assert!(audio.iter().any(|l| l.trim() == "a=recvonly"), "audio recvonly: {audio:?}");
+            assert!(audio.iter().any(|l| l.trim() == "a=rtpmap:111 opus/48000/2"), "opus pt: {audio:?}");
+            assert!(
+                audio.iter().any(|l| l.trim()
+                    == "a=fmtp:111 minptime=10;sr=48000;stereo=1;useinbandfec=0"),
+                "opus fmtp: {audio:?}"
+            );
+            assert!(audio.iter().any(|l| l.contains("odmf-audio-timing")), "extmap: {audio:?}");
+        }
     }
 }

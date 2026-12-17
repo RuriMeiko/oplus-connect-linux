@@ -12,3 +12,6 @@
 # Local logs & OS clutter
 *.log
 .DS_Store
+
+# Machine-local Cargo config
+/.cargo/config.toml

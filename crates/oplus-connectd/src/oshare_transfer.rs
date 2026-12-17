@@ -240,15 +240,30 @@ impl OShareUploadServer {
         if local_paths.is_empty() {
             bail!("No files provided");
         }
+        // Expand directories recursively into regular files (Linux right-click/folder send).
+        let mut expanded: Vec<PathBuf> = Vec::new();
+        for p in &local_paths {
+            let meta = fs::metadata(p)?;
+            if meta.is_file() {
+                expanded.push(p.clone());
+            } else if meta.is_dir() {
+                collect_dir_files(p, &mut expanded);
+            } else {
+                bail!("Not a regular file: {:?}", p);
+            }
+        }
+        if expanded.is_empty() {
+            bail!("No regular files found in {:?}", local_paths);
+        }
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(1);
-        let mut files = Vec::with_capacity(local_paths.len());
-        for (idx, local_path) in local_paths.into_iter().enumerate() {
+        let mut files = Vec::with_capacity(expanded.len());
+        for (idx, local_path) in expanded.into_iter().enumerate() {
             let meta = fs::metadata(&local_path)?;
             if !meta.is_file() {
-                bail!("Not a regular file: {:?}", local_path);
+                continue;
             }
             let file_name = local_path
                 .file_name()
@@ -524,6 +539,29 @@ async fn handle_upload_server_conn(
         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .await;
     Ok(())
+}
+
+fn collect_dir_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            // avoid following symlinked directories into loops
+            if fs::symlink_metadata(&path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                continue;
+            }
+            collect_dir_files(&path, out);
+        } else if ft.is_file() {
+            out.push(path);
+        } else if ft.is_symlink() {
+            if fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
+                out.push(path);
+            }
+        }
+    }
 }
 
 fn parse_query_param(query: &str, key: &str) -> Option<String> {

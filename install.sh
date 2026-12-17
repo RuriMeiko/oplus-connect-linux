@@ -20,8 +20,9 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: ./install.sh --dmg /path/to/O+Connect.dmg"
             echo ""
             echo "Extracts OPPO's official macOS O+Connect frontend locally,"
-            echo "builds oplus-connectd and oplus-connect-ui, and installs"
-            echo "O+ Connect to ~/.local/share/oplus-connect with a desktop shortcut."
+            echo "builds oplus-connectd, GPUI oplus-connect-ui and oplus-send, and installs"
+            echo "  O+ Connect to ~/.local/share/oplus-connect with a desktop shortcut,"
+            echo "  plus pure-Rust oplus-send + KDE right-click service menu."
             exit 0
             ;;
         *)
@@ -163,36 +164,35 @@ for raw in svgs:
         open(os.path.join(out_dir, name), "wb").write(raw)
 PY
     fi
-}
 
-step_install_electron() {
-    cp -a "$ROOT/linux-electron-shim" "$INSTALL_DIR/electron-shim"
-    rm -rf "$INSTALL_DIR/electron-shim/node_modules" "$INSTALL_DIR/electron-shim/package-lock.json"
-    (cd "$INSTALL_DIR/electron-shim" && npm install --no-audit --no-fund --ignore-scripts=false)
-    if [[ ! -x "$INSTALL_DIR/electron-shim/node_modules/electron/dist/electron" ]]; then
-        (cd "$INSTALL_DIR/electron-shim/node_modules/electron" && node install.js) || true
+    # Install the native GPUI UI assets (sidebar icons, welcome art, cast icons).
+    mkdir -p "$INSTALL_DIR/assets"
+    cp -a "$ROOT/crates/oplus-connect-ui/assets/macos-ui" "$INSTALL_DIR/assets/"
+    if [[ -d "$cast_assets" ]]; then
+        cp -a "$cast_assets" "$INSTALL_DIR/assets/macos-cast"
     fi
-    if [[ ! -x "$INSTALL_DIR/electron-shim/node_modules/electron/dist/electron" ]]; then
-        local ezip
-        ezip="$(find "$HOME/.cache/electron" -name 'electron-v26.6.10-linux-x64.zip' 2>/dev/null | head -n 1 || true)"
-        if [[ -n "$ezip" ]]; then
-            7z x -y -o"$INSTALL_DIR/electron-shim/node_modules/electron/dist" "$ezip"
-            echo -n "electron" > "$INSTALL_DIR/electron-shim/node_modules/electron/path.txt"
-            chmod +x "$INSTALL_DIR/electron-shim/node_modules/electron/dist/electron"
-        fi
-    fi
-    [[ -x "$INSTALL_DIR/electron-shim/node_modules/electron/dist/electron" ]]
+    # The unpacked web frontend is only needed to extract the cast icons above.
+    rm -rf "$INSTALL_DIR/app_unpacked"
 }
 
 step_build_rust() {
-    (cd "$ROOT" && cargo build --release -p oplus-connectd -p oplus-connect-ui)
+    (cd "$ROOT" && cargo build --release -p oplus-connectd -p oplus-connect-ui -p oplus-send)
     cp -a "$ROOT/target/release/oplus-connectd" "$INSTALL_DIR/bin/oplus-connectd"
     cp -a "$ROOT/target/release/oplus-connect-ui" "$INSTALL_DIR/bin/oplus-connect-ui"
-    strip --strip-unneeded "$INSTALL_DIR/bin/oplus-connectd" "$INSTALL_DIR/bin/oplus-connect-ui" 2>/dev/null || true
+    cp -a "$ROOT/target/release/oplus-send" "$INSTALL_DIR/bin/oplus-send"
+    ln -sf "$INSTALL_DIR/bin/oplus-send" "$HOME/.local/bin/oplus-send"
+    strip --strip-unneeded "$INSTALL_DIR/bin/oplus-connectd" "$INSTALL_DIR/bin/oplus-connect-ui" "$INSTALL_DIR/bin/oplus-send" 2>/dev/null || true
+    local mc_dir="$HOME/.config/oplus-connect-linux-electron/Resources/RightClickCLI.app/Contents/PlugIns/FinderSyncExc.appex/Contents/Resources"
+    mkdir -p "$mc_dir"
+    if [[ ! -f "$mc_dir/menuConfig.json" ]]; then
+        printf '%s\n' '{"contextualMenuForItems":[{"title":"Gửi tới điện thoại"}],"contextualMenuForContainers":[]}' > "$mc_dir/menuConfig.json"
+    fi
 }
 
 step_install_shortcut() {
-    if [[ -f "$INSTALL_DIR/app_unpacked/icon.png" ]]; then
+    if [[ -f "$INSTALL_DIR/resources/icon.png" ]]; then
+        cp -a "$INSTALL_DIR/resources/icon.png" "$ICON_DIR/oplus-connect.png"
+    elif [[ -f "$INSTALL_DIR/app_unpacked/icon.png" ]]; then
         cp -a "$INSTALL_DIR/app_unpacked/icon.png" "$ICON_DIR/oplus-connect.png"
     fi
 
@@ -201,8 +201,32 @@ step_install_shortcut() {
 set -euo pipefail
 export OPLUS_APP_ROOT="$HOME/.local/share/oplus-connect"
 export OPLUS_EXEC="$HOME/.local/bin/oplus-connect"
-cd "$OPLUS_APP_ROOT/electron-shim"
-exec ./node_modules/electron/dist/electron --no-sandbox --ozone-platform-hint=auto . "$@"
+
+# Start oplus-connectd when its control socket is not live.
+if [[ -x "$OPLUS_APP_ROOT/bin/oplus-connectd" ]] && ! python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect("/tmp/oplus-connectd.sock")' 2>/dev/null; then
+  NAME="$(python3 - <<'PY' 2>/dev/null || true
+import json, os
+p = os.path.expanduser("~/.config/oplus-connect-linux-electron/config.json")
+try:
+    cfg = json.load(open(p))
+except Exception:
+    cfg = {}
+print((cfg.get("localDeviceInfo") or {}).get("deviceName") or (cfg.get("devicePublicData") or {}).get("deviceName") or "")
+PY
+)"
+  rm -f /tmp/oplus-connectd.sock /tmp/oplus-connectd-oshare.sock /tmp/oplus-connectd-databus.sock
+  if [[ -n "$NAME" ]]; then
+    setsid "$OPLUS_APP_ROOT/bin/oplus-connectd" --name "$NAME" >>/tmp/oplus-connectd.log 2>&1 < /dev/null &
+  else
+    setsid "$OPLUS_APP_ROOT/bin/oplus-connectd" >>/tmp/oplus-connectd.log 2>&1 < /dev/null &
+  fi
+  for _ in $(seq 1 30); do
+    [[ -S /tmp/oplus-connectd.sock ]] && break
+    sleep 0.1
+  done
+fi
+
+exec "$OPLUS_APP_ROOT/bin/oplus-connect-ui" "$@"
 LAUNCH
     chmod +x "$BIN_LINK"
 
@@ -216,16 +240,36 @@ Exec=$BIN_LINK
 Icon=oplus-connect
 Terminal=false
 Categories=Network;Utility;FileTransfer;
-StartupWMClass=oplus-connect-linux-electron
+StartupWMClass=oplus-connect-ui
 Keywords=oppo;oneplus;coloros;phone;mirror;cast;share;
 DESK
     update-desktop-database "$APP_DIR" 2>/dev/null || true
+
+    # KDE Dolphin / Konqueror right-click service menu (RightClickCLI.app replacement)
+    local sm_dir="$HOME/.local/share/kio/servicemenus"
+    mkdir -p "$sm_dir"
+    cat > "$sm_dir/oplus-connect-send.desktop" <<SENDMENU
+[Desktop Entry]
+Type=Service
+ServiceTypes=KonqPopupMenu/Plugin
+MimeType=all/all;
+Actions=SendToPhone;
+Icon=oplus-connect
+X-KDE-Priority=TopLevel
+X-KDE-Submenu=O+ Connect
+
+[Desktop Action SendToPhone]
+Name=Gửi tới điện thoại (O+ Connect)
+Name[en]=Send to phone (O+ Connect)
+Icon=oplus-connect
+Exec=$HOME/.local/bin/oplus-send --direct %F
+SENDMENU
+    kbuildsycoca6 >/dev/null 2>&1 || true
 }
 
 run_step "Extracting O+Connect.dmg" step_extract_dmg
 run_step "Unpacking frontend & cast UI assets" step_unpack_frontend
-run_step "Installing Electron runtime" step_install_electron
-run_step "Building native daemon & GTK4 cast UI" step_build_rust
+run_step "Building native daemon, GPUI UI & oplus-send" step_build_rust
 run_step "Installing launcher & desktop shortcut" step_install_shortcut
 
 echo ""
@@ -234,4 +278,5 @@ echo "  Launch from your app menu (${BOLD}O+ Connect${RESET}) or run: ${CYAN}opl
 echo ""
 echo "${DIM}Optional (for wired USB TUN mode):${RESET}"
 echo "  sudo setcap cap_net_admin+ep $INSTALL_DIR/bin/oplus-connectd"
+echo "  (udev rule + systemd user unit: see docs/LINUX_INTEGRATION.md)"
 echo ""

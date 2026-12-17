@@ -231,7 +231,7 @@ pub fn decrypt_signaling_payload(odmf_key: &[u8; 32], frame: &[u8]) -> Result<Ve
 }
 
 /// Write a 2-byte big-endian length-prefixed frame to an Odmf signaling TCP stream.
-async fn write_odmf_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
+pub async fn write_odmf_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
     let len = u16::try_from(payload.len())
         .map_err(|_| anyhow!("Odmf signaling frame too large: {}B", payload.len()))?;
     stream.write_all(&len.to_be_bytes()).await?;
@@ -241,7 +241,7 @@ async fn write_odmf_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> 
 }
 
 /// Read a 2-byte big-endian length-prefixed frame from an Odmf signaling TCP stream.
-async fn read_odmf_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+pub async fn read_odmf_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
     let mut hdr = [0u8; 2];
     stream.read_exact(&mut hdr).await?;
     let len = u16::from_be_bytes(hdr) as usize;

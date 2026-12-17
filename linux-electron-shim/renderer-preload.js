@@ -8,6 +8,19 @@ try {
   });
 } catch (_) {}
 
+// Force Vietnamese UI language in every renderer (official lang pack vi-VN)
+try {
+  process.env.LOCALE = "vi-VN";
+  process.env.LANG = "vi_VN.UTF-8";
+  process.env.LANGUAGE = "vi";
+  if (typeof navigator !== "undefined") {
+    try {
+      Object.defineProperty(navigator, "language", { get: () => "vi-VN", configurable: true });
+      Object.defineProperty(navigator, "languages", { get: () => ["vi-VN", "vi"], configurable: true });
+    } catch (_) {}
+  }
+} catch (_) {}
+
 // Replace missing macOS fonts (`-apple-system`, `SF Pro`, `PingFang SC`) so Chromium
 // never falls back to serif / Times New Roman on Linux.
 const injectLinuxFonts = () => {
@@ -57,11 +70,11 @@ const hideRemoteControlEntries = () => {
       if (el.children.length > 0) continue;
       const rawTxt = (el.textContent || "").trim();
       if (rawTxt === "CS_STOP_CAST") {
-        el.textContent = "Stop casting";
+        el.textContent = "Dừng phát màn hình";
         continue;
       }
       const txt = rawTxt.toLowerCase();
-      if (txt === "remote control" || txt === "远程控制") {
+      if (txt === "remote control" || txt === "điều khiển từ xa" || txt === "远程控制") {
         // Only climb to an enclosing item container that exclusively wraps "Remote control"
         // (never hide a shared parent row that also contains "Screencast" or other buttons!)
         let target = el;
@@ -131,11 +144,11 @@ if (typeof window !== "undefined") {
       card.style.cssText =
         "width:340px;background:#252528;color:#f2f2f7;border:1px solid rgba(255,255,255,0.12);border-radius:16px;padding:20px;box-shadow:0 16px 40px rgba(0,0,0,0.5);font-family:inherit;";
       card.innerHTML = `
-        <div style="font-size:16px;font-weight:600;margin-bottom:12px;">Device name</div>
+        <div style="font-size:16px;font-weight:600;margin-bottom:12px;">Tên thiết bị</div>
         <input id="oplus-rename-input" type="text" maxlength="40" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,0.18);background:#1b1b1e;color:#fff;font-size:14px;outline:none;margin-bottom:16px;" />
         <div style="display:flex;justify-content:flex-end;gap:10px;">
-          <button id="oplus-rename-cancel" style="padding:8px 16px;border-radius:18px;border:none;background:rgba(255,255,255,0.1);color:#fff;cursor:pointer;font-size:13px;">Cancel</button>
-          <button id="oplus-rename-save" style="padding:8px 18px;border-radius:18px;border:none;background:#0a84ff;color:#fff;cursor:pointer;font-size:13px;font-weight:600;">Save</button>
+          <button id="oplus-rename-cancel" style="padding:8px 16px;border-radius:18px;border:none;background:rgba(255,255,255,0.1);color:#fff;cursor:pointer;font-size:13px;">Hủy</button>
+          <button id="oplus-rename-save" style="padding:8px 18px;border-radius:18px;border:none;background:#0a84ff;color:#fff;cursor:pointer;font-size:13px;font-weight:600;">Lưu</button>
         </div>
       `;
       backdrop.appendChild(card);
@@ -168,7 +181,7 @@ if (typeof window !== "undefined") {
             }
           }
           const { spawn } = require("child_process");
-          spawn("notify-send", ["O+ Connect", `Device name updated to "${next}"`], {
+          spawn("notify-send", ["O+ Connect", `Đã đổi tên thiết bị thành "${next}"`], {
             stdio: "ignore",
             detached: true,
           }).unref();
@@ -198,7 +211,7 @@ if (typeof window !== "undefined") {
             rect.height > 24 &&
             rect.height <= 80 &&
             rect.width > 180 &&
-            (txt === "Device name" || txt.startsWith("Device name") || txt === "设备名称")
+            (txt === "Device name" || txt.startsWith("Device name") || txt === "Tên thiết bị" || txt.startsWith("Tên thiết bị") || txt === "设备名称")
           ) {
             e.preventDefault();
             e.stopPropagation();
@@ -255,7 +268,7 @@ if (typeof window !== "undefined") {
         "position:fixed;inset:12px;z-index:2147483647;display:none;align-items:center;justify-content:center;" +
         "border:2px dashed #4c8dff;border-radius:16px;background:rgba(20,24,36,0.78);color:#fff;" +
         "font-size:18px;font-weight:600;pointer-events:none;backdrop-filter:blur(6px);";
-      el.textContent = "Drop files to send to phone (OPPO Connect)";
+      el.textContent = "Thả tệp để gửi tới điện thoại (O+ Connect)";
       document.body.appendChild(el);
     }
     return el;

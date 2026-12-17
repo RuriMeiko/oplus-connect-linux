@@ -7,7 +7,7 @@
 <p align="center">
   <a href="#requirements"><img src="https://img.shields.io/badge/platform-Linux%20x86__64-blue.svg" height="20" alt="Platform" /></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/display-Wayland%20%2F%20X11-informational.svg" height="20" alt="Wayland" /></a>
-  <a href="#architecture"><img src="https://img.shields.io/badge/backend-Rust%20%2B%20GTK4-orange.svg" height="20" alt="Rust" /></a>
+  <a href="#architecture"><img src="https://img.shields.io/badge/backend-Rust%20%2B%20GPUI-orange.svg" height="20" alt="Rust" /></a>
   <a href="#what-works"><img src="https://img.shields.io/badge/ColorOS-15%20%2F%2016%20%2F%2017-0066FF.svg" height="20" alt="ColorOS" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" height="20" alt="MIT License" /></a>
 </p>
@@ -18,11 +18,11 @@
 
 ---
 
-O+ Connect for Linux brings OPPO's O+ Connect ecosystem to Linux desktops. It speaks ColorOS's native OAF, SCP/UKEY2, DataBus, OShare, and Odmf WebRTC protocols from a Rust daemon (`oplus-connectd`), loads the official O+ Connect frontend through a Linux Electron shim, and renders screen casting in a GTK4 window backed by GStreamer VA-API hardware decoding.
+O+ Connect for Linux brings OPPO's O+ Connect ecosystem to Linux desktops. It speaks ColorOS's native OAF, SCP/UKEY2, DataBus, OShare, and Odmf WebRTC protocols from a Rust daemon (`oplus-connectd`) and ships a native GPUI frontend styled 1:1 after the macOS app, with GStreamer VA-API hardware decoding for screen casting.
 
 ## Preview
 
-| Main Window | Screen Mirroring (GTK4) |
+| Main Window | Screen Mirroring (GPUI) |
 | :---: | :---: |
 | ![Main Window](docs/screenshots/main-window.png) | ![Cast Window](docs/screenshots/cast-window.png) |
 
@@ -42,26 +42,26 @@ O+ Connect for Linux brings OPPO's O+ Connect ecosystem to Linux desktops. It sp
 ## Architecture
 
 ```text
-┌─────────────────────────────────┐      UDS IPC       ┌──────────────────────────────────┐
-│  Official O+ Connect Frontend   │ ◄────────────────► │   oplus-connectd (Rust daemon)   │
-│  (Linux Electron Shim + WebDAV) │   /tmp/oplus-*     │  OAF · SCP/UKEY2 · DataBus · BLE │
-└─────────────────────────────────┘                    │  OShare · Odmf WebRTC · Audio    │
-                                                       └────────────────┬─────────────────┘
-                                                                        │ H.264 Unix socket
-                                                                        ▼
-                                                       ┌──────────────────────────────────┐
-                                                       │    oplus-connect-ui (GTK4/Adw)   │
-                                                       │  GStreamer vah264dec · GPU draw  │
-                                                       └──────────────────────────────────┘
+┌──────────────────────────────────┐      UDS IPC       ┌──────────────────────────────────┐
+│  oplus-connect-ui (GPUI native)  │ ◄────────────────► │   oplus-connectd (Rust daemon)   │
+│  macOS-style main, cast, drop UI │   /tmp/oplus-*     │  OAF · SCP/UKEY2 · DataBus · BLE │
+└──────────────────────────────────┘                    │  OShare · Odmf WebRTC · Audio    │
+                                                        └────────────────┬─────────────────┘
+                                                                         │ H.264 Unix socket
+                                                                         ▼
+                                                        ┌──────────────────────────────────┐
+                                                        │  oplus-connect-ui cast window    │
+                                                        │  GStreamer vah264dec · GPU draw  │
+                                                        └──────────────────────────────────┘
 ```
 
 - **`crates/oplus-connectd`**: Rust backend handling discovery, pairing, encrypted DataBus/OShare channels, WebRTC H.264 transport, ReverseControl input, and PipeWire/Bluetooth/ADB audio supervision.
-- **`crates/oplus-connect-ui`**: Native GTK4 + libadwaita cast window and floating drop zone with zero-copy GStreamer `MappedBuffer` frame handoff.
-- **`linux-electron-shim`**: Relocatable Electron wrapper (`launcher.js`, `neon-bridge-shim.js`, `renderer-preload.js`) that bridges macOS IPC and native-addon calls to `oplus-connectd`.
+- **`crates/oplus-connect-ui`**: Native GPUI app with a 1:1 macOS-styled main window (sidebar, device home, files, cast, notifications, settings), cast window, floating drop zone, and a GTK4/WebKit OPPO account login helper; cast frames are decoded via GStreamer and rendered through the GPU with zero-copy `MappedBuffer` handoff.
+- **`crates/oplus-send`**: Native right-click / service-menu helper that sends files straight to `oplus-connectd` (`--direct`).
 
 ## Requirements
 
-- Rust toolchain (`cargo`)
+- Rust toolchain (`cargo` + `rustup`; `rust-toolchain.toml` pins `nightly-2026-11-03` for GPUI 0.3)
 - Node.js (`node`, `npm`, `npx`)
 - `7z` (`p7zip`), `python3`, `ffmpeg`, `wl-clipboard` (Wayland)
 - GTK4, libadwaita, WebKitGTK 6, GStreamer (`base`, `good`, `bad`, `va`)
@@ -104,7 +104,7 @@ chmod +x install.sh
 ./install.sh --dmg ~/Downloads/O+Connect.dmg
 ```
 
-`install.sh` unpacks the official frontend and cast icons locally, installs the Electron runtime, builds `oplus-connectd` and `oplus-connect-ui` in release mode, and installs everything into `~/.local/share/oplus-connect` with a launcher at `~/.local/bin/oplus-connect` and a desktop entry at `~/.local/share/applications/oplus-connect.desktop`. Full installer output is logged to `/tmp/oplus-connect-install.log`.
+`install.sh` extracts the required image and cast icon assets from the official DMG locally, builds `oplus-connectd`, `oplus-connect-ui` and `oplus-send` in release mode, and installs everything into `~/.local/share/oplus-connect` with a launcher at `~/.local/bin/oplus-connect` and a desktop entry at `~/.local/share/applications/oplus-connect.desktop`. No Electron runtime is installed. Full installer output is logged to `/tmp/oplus-connect-install.log`.
 
 ### Optional: wired USB TUN mode
 
@@ -155,7 +155,7 @@ rm -rf ~/.config/O+Connect ~/.config/oplus-connect-linux-electron ~/.config/oplu
 ## Troubleshooting
 
 - **Daemon logs**: `tail -f /tmp/oplus-connectd.log`
-- **Frontend logs**: Quit O+ Connect from the system tray, then run `oplus-connect 2>&1 | tee /tmp/oplus-electron.log`.
+- **Frontend logs**: Quit O+ Connect, then run `oplus-connect 2>&1 | tee /tmp/oplus-connect-ui.log`.
 - **Audio logs**: `journalctl --user -u pipewire -u wireplumber -n 50 --no-pager`
 - **Bluetooth A2DP stuttering on combo Wi-Fi/BT cards**: If your laptop uses a shared Wi-Fi/BT radio (such as Realtek RTL8852AE), restricting BlueZ A2DP codecs to `sbc_xq` / `sbc` / `aac` / `aptx` and raising `bluez5.decode-buffer.latency` in `~/.config/wireplumber/wireplumber.conf.d/` prevents dropouts during 60fps Wi-Fi casting.
 

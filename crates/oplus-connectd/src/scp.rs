@@ -65,6 +65,8 @@ pub struct ScpSyncData {
     pub model_id: String,
     #[prost(int32, tag = "7")]
     pub link_type: i32,
+    #[prost(int32, tag = "8")]
+    pub open_connection_mode: i32,
 }
 
 #[derive(Clone, PartialEq, Message)]
