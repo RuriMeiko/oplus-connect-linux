@@ -1043,7 +1043,7 @@ impl OdmfWebRtcSession {
                             }
                         }
                     }
-                } else if is_audio && mime.to_lowercase().contains("opus") {
+                } else if mime.to_lowercase().contains("opus") {
                     let pt = codec.payload_type;
                     let caps = format!(
                         "application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload={pt}"
@@ -1064,6 +1064,10 @@ impl OdmfWebRtcSession {
                             "rtpopusdepay",
                             "!",
                             "opusdec",
+                            "!",
+                            "audioconvert",
+                            "!",
+                            "audioresample",
                             "!",
                             "pipewiresink",
                             "sync=false",

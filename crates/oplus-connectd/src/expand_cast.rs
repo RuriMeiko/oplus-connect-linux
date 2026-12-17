@@ -801,11 +801,11 @@ async fn acquire_portal(mode: u8) -> Result<PortalSession> {
         .ok_or_else(|| anyhow!("portal CreateSession: missing session_handle"))?;
     let session_obj = OwnedObjectPath::try_from(session_handle.clone())?;
 
-    // SelectDevices: POINTER (bit 1 -> value 2).
+    // SelectDevices: KEYBOARD (1) | POINTER (2) = 3.
     let token = portal_token("dev");
     let mut opts: HashMap<&str, ZValue> = HashMap::new();
     opts.insert("handle_token", ZValue::from(token.as_str()));
-    opts.insert("types", ZValue::from(2u32));
+    opts.insert("types", ZValue::from(3u32));
     portal_call(
         &conn,
         "org.freedesktop.portal.RemoteDesktop",
@@ -921,6 +921,56 @@ impl PortalSession {
             )
             .await
             .context("NotifyPointerButton")?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    async fn notify_pointer_axis_discrete(&self, axis: u32, steps: i32) -> Result<()> {
+        let opts: HashMap<&str, ZValue> = HashMap::new();
+        self.conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some("org.freedesktop.portal.RemoteDesktop"),
+                "NotifyPointerAxisDiscrete",
+                &(&self.session_obj, opts, axis, steps),
+            )
+            .await
+            .context("NotifyPointerAxisDiscrete")?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    async fn notify_keyboard_keycode(&self, keycode: i32, pressed: bool) -> Result<()> {
+        let opts: HashMap<&str, ZValue> = HashMap::new();
+        let state: u32 = if pressed { 1 } else { 0 };
+        self.conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some("org.freedesktop.portal.RemoteDesktop"),
+                "NotifyKeyboardKeycode",
+                &(&self.session_obj, opts, keycode, state),
+            )
+            .await
+            .context("NotifyKeyboardKeycode")?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    async fn notify_keyboard_keysym(&self, keysym: i32, pressed: bool) -> Result<()> {
+        let opts: HashMap<&str, ZValue> = HashMap::new();
+        let state: u32 = if pressed { 1 } else { 0 };
+        self.conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some("org.freedesktop.portal.RemoteDesktop"),
+                "NotifyKeyboardKeysym",
+                &(&self.session_obj, opts, keysym, state),
+            )
+            .await
+            .context("NotifyKeyboardKeysym")?;
         Ok(())
     }
 }
@@ -1266,6 +1316,7 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires interactive XDG Desktop Portal approval"]
     async fn portal_smoke() {
         let portal = acquire_portal(2).await.expect("acquire portal");
         eprintln!("PORTAL OK node={} logical={}x{}", portal.node, portal.logical_w, portal.logical_h);
