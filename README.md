@@ -12,13 +12,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" height="20" alt="MIT License" /></a>
 </p>
 
-[Features](#what-works) · [Requirements](#requirements) · [Installation](#installation) · [Usage](#usage) · [Updating](#updating) · [Uninstalling](#uninstalling) · [Troubleshooting](#troubleshooting)
+[Features](#what-works) · [Architecture](#architecture) · [Requirements](#requirements) · [Installation](#installation) · [Usage](#usage) · [Environment Flags](#environment-flags) · [Troubleshooting](#troubleshooting) · [Credits](#credits)
 
 </div>
 
 ---
 
-O+ Connect for Linux brings OPPO's O+ Connect ecosystem to Linux desktops. It speaks ColorOS's native OAF, SCP/UKEY2, DataBus, OShare, and Odmf WebRTC protocols from a Rust daemon (`oplus-connectd`) and ships a native GPUI frontend styled 1:1 after the macOS app, with GStreamer VA-API hardware decoding for screen casting.
+**O+ Connect for Linux** brings OPPO's O+ Connect ecosystem natively to Linux desktops. Written in Rust, it speaks ColorOS's native **OAF**, **SCP/UKEY2**, **DataBus**, **OShare**, and **Odmf WebRTC** protocols via `oplus-connectd`, paired with a native **GPUI** desktop app (`oplus-connect-ui`) and a file-manager quick-send helper (`oplus-send`).
+
+> This repository is an active continuation built on top of [Reiux/oplus-connect-linux](https://github.com/Reiux/oplus-connect-linux) (MIT), adding a full native GPUI UI, bidirectional screen casting with audio (Phone ↔ PC + Linux remote control via XDG Desktop Portal), `oplus-send`, 2.4GHz Bluetooth coexistence fixes, and popup-free reconnect behavior.
 
 ## Preview
 
@@ -30,81 +32,82 @@ O+ Connect for Linux brings OPPO's O+ Connect ecosystem to Linux desktops. It sp
 
 | Feature | Details |
 | :--- | :--- |
-| **Pairing & discovery** | QR code pairing, BLE Peripheral + Central discovery (`0x079A` / `FD70`), LAN discovery, and automatic LAN reconnect after first pair. |
-| **Screen mirroring** | Hardware-decoded H.264 over WebRTC (`vah264dec`), full mouse, keyboard, scroll wheel, and touchpad pinch-to-zoom input, plus portrait/landscape auto-fit. |
-| **Multi-window app casting** | Cast multiple phone apps in separate floating windows with dynamic `720x1600` scaling under multi-window load and automatic restoration to full quality when back to one window. |
+| **Pairing & LAN discovery** | QR code pairing, LAN SDP (`239.255.255.250:10150`) + mDNS discovery, and optional BLE discovery/advertising (`0x079A` / `FD70`). |
+| **Phone → PC screen mirroring + audio** | H.264 over WebRTC (`vah264dec` hardware decode with automatic `avdec_h264` fallback), full mouse, keyboard, scroll, and pinch-to-zoom input, multi-window app casting, plus native WebRTC Opus audio → PipeWire (with automatic `scrcpy` raw PCM over USB/Wireless ADB or Bluetooth A2DP Sink fallback). |
+| **PC → Phone screen cast & remote Linux control + audio** | Cast your Linux desktop to your phone via XDG Desktop Portal (`ScreenCast` + `RemoteDesktop` over PipeWire), stream system audio (`@DEFAULT_MONITOR@` → Opus PT 111), and control your Linux desktop remotely from your phone touchscreen. |
 | **Remote wake & OLED off** | Casting while your phone is asleep wakes it over native ReverseControl so you can enter your PIN; after unlock, ColorOS `CastManagerService` turns the physical OLED off without locking the phone. |
-| **Cast audio** | Automatic PipeWire routing via `scrcpy` raw PCM over USB (`20ms/8ms`) or Wireless ADB (`40ms/10ms`), with automatic Bluetooth A2DP Sink fallback when ADB is unavailable. |
-| **File transfers & WebDAV** | High-speed OShare transfers in both directions, drag-and-drop onto the cast window or floating drop zone, and a local WebDAV share at `webdav://127.0.0.1:46899/`. |
+| **File transfers, `oplus-send` & WebDAV** | High-speed OShare transfers in both directions, drag-and-drop onto the cast window or floating drop zone, right-click desktop send helper (`oplus-send --direct`), and a local WebDAV share at `webdav://127.0.0.1:46899/`. |
 | **Clipboard & notifications** | Two-way text clipboard sync, phone screenshot sync to the Wayland clipboard (`MaterialFlow`), and desktop notification forwarding. |
+| **2.4GHz wireless friendly** | Continuous BLE scanning and peripheral advertising are **disabled by default** to prevent 2.4GHz wireless keyboard/mouse interference on combo Wi-Fi/BT adapters (e.g., Intel AX201). |
 | **Cast tools** | macOS-style cast titlebar, auto-hiding Back / Home / Recents pill, `Alt+A` PNG screenshots (`~/Pictures/O+Connect/`), and an optional `WASD` + `Space/J/K/L` game keymap. |
 
 ## Architecture
 
 ```text
-┌──────────────────────────────────┐      UDS IPC       ┌──────────────────────────────────┐
-│  oplus-connect-ui (GPUI native)  │ ◄────────────────► │   oplus-connectd (Rust daemon)   │
-│  macOS-style main, cast, drop UI │   /tmp/oplus-*     │  OAF · SCP/UKEY2 · DataBus · BLE │
-└──────────────────────────────────┘                    │  OShare · Odmf WebRTC · Audio    │
-                                                        └────────────────┬─────────────────┘
-                                                                         │ H.264 Unix socket
-                                                                         ▼
-                                                        ┌──────────────────────────────────┐
-                                                        │  oplus-connect-ui cast window    │
-                                                        │  GStreamer vah264dec · GPU draw  │
-                                                        └──────────────────────────────────┘
+┌──────────────────────────────────┐      UDS IPC       ┌────────────────────────────────────────┐
+│  oplus-connect-ui (GPUI native)  │ ◄────────────────► │        oplus-connectd (Rust)           │
+│  Main window · Cast · Drop zone  │   /tmp/oplus-*     │  OAF · SCP/UKEY2 · DataBus · OShare    │
+└──────────────────────────────────┘                    │  Odmf WebRTC (Phone↔PC Video + Opus)   │
+                                                        │  XDG RemoteDesktop / PipeWire Portal   │
+┌──────────────────────────────────┐                    └───────────────────┬────────────────────┘
+│  oplus-send (Right-click helper) │ ─── /tmp/oplus-connectd.sock ──────────┤
+└──────────────────────────────────┘                                        ▼
+                                                                 ColorOS 15 / 16 / 17 Phone
 ```
 
-- **`crates/oplus-connectd`**: Rust backend handling discovery, pairing, encrypted DataBus/OShare channels, WebRTC H.264 transport, ReverseControl input, and PipeWire/Bluetooth/ADB audio supervision.
-- **`crates/oplus-connect-ui`**: Native GPUI app with a 1:1 macOS-styled main window (sidebar, device home, files, cast, notifications, settings), cast window, floating drop zone, and a GTK4/WebKit OPPO account login helper; cast frames are decoded via GStreamer and rendered through the GPU with zero-copy `MappedBuffer` handoff.
-- **`crates/oplus-send`**: Native right-click / service-menu helper that sends files straight to `oplus-connectd` (`--direct`).
+- **`crates/oplus-connectd`**: Rust background daemon handling LAN/BLE discovery, pairing, encrypted DataBus/OShare channels, bidirectional WebRTC H.264 + Opus transport, ReverseControl input, XDG `RemoteDesktop`/`ScreenCast` portal capture, and audio supervision.
+- **`crates/oplus-connect-ui`**: Native GPUI desktop app (sidebar, device home, file manager, phone cast window, PC-to-phone remote cast toggle, notifications, settings) plus a GTK4/WebKit OPPO account login dialog.
+- **`crates/oplus-send`**: Native file-manager / CLI helper to send files directly to `oplus-connectd`.
+
+See also [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOCOL.md), [docs/LINUX_INTEGRATION.md](docs/LINUX_INTEGRATION.md), and [docs/OOBKEY_PROTOCOL.md](docs/OOBKEY_PROTOCOL.md).
 
 ## Requirements
 
 - Rust toolchain (`cargo` + `rustup`; `rust-toolchain.toml` pins `nightly-2026-11-03` for GPUI 0.3)
-- Node.js (`node`, `npm`, `npx`)
 - `7z` (`p7zip`), `python3`, `ffmpeg`, `wl-clipboard` (Wayland)
-- GTK4, libadwaita, WebKitGTK 6, GStreamer (`base`, `good`, `bad`, `va`)
-- Optional: `scrcpy` and `adb` for wired/wireless raw PCM cast audio
+- GTK4, libadwaita, WebKitGTK 6, PipeWire, XDG Desktop Portal (`xdg-desktop-portal` + compositor backend)
+- GStreamer (`base`, `good`, `bad`, `ugly`/`libav` for `x264enc`/`avdec_h264`, and optionally `va` for hardware `vah264dec`)
+- Optional: `scrcpy` and `adb` for wired/wireless raw PCM cast audio fallback
 
 **Arch / CachyOS**
 
 ```bash
-sudo pacman -S --needed rust nodejs npm p7zip python ffmpeg wl-clipboard \
+sudo pacman -S --needed rust p7zip python ffmpeg wl-clipboard \
   gtk4 libadwaita webkitgtk-6.0 gstreamer gst-plugins-base gst-plugins-good \
-  gst-plugins-bad gst-plugin-va scrcpy android-tools
+  gst-plugins-bad gst-plugins-ugly gst-libav gst-plugin-va scrcpy android-tools
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install rust cargo nodejs npm p7zip p7zip-plugins python3 ffmpeg wl-clipboard \
+sudo dnf install rust cargo p7zip p7zip-plugins python3 ffmpeg wl-clipboard \
   gtk4-devel libadwaita-devel webkitgtk6.0-devel gstreamer1-devel \
   gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free \
-  gstreamer1-vaapi android-tools
+  gstreamer1-plugins-ugly gstreamer1-libav gstreamer1-vaapi android-tools
 ```
 
 **Ubuntu / Debian**
 
 ```bash
-sudo apt install cargo nodejs npm p7zip-full python3 ffmpeg wl-clipboard \
+sudo apt install cargo p7zip-full python3 ffmpeg wl-clipboard \
   libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev \
   libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-  gstreamer1.0-vaapi adb
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-vaapi gstreamer1.0-pipewire \
+  scrcpy adb
 ```
 
 ## Installation
 
-This repository contains no proprietary OPPO binaries or frontend assets. Download the official macOS `O+Connect.dmg` installer from [connect.oppo.com](https://connect.oppo.com/), then run the installer script:
+This repository contains no proprietary OPPO binaries. Download the official macOS `O+Connect.dmg` installer from [connect.oppo.com](https://connect.oppo.com/), then run the installer script:
 
 ```bash
-git clone https://github.com/reiux/oplus-connect-linux.git
+git clone https://github.com/RuriMeiko/oplus-connect-linux.git
 cd oplus-connect-linux
 chmod +x install.sh
 ./install.sh --dmg ~/Downloads/O+Connect.dmg
 ```
 
-`install.sh` extracts the required image and cast icon assets from the official DMG locally, builds `oplus-connectd`, `oplus-connect-ui` and `oplus-send` in release mode, and installs everything into `~/.local/share/oplus-connect` with a launcher at `~/.local/bin/oplus-connect` and a desktop entry at `~/.local/share/applications/oplus-connect.desktop`. No Electron runtime is installed. Full installer output is logged to `/tmp/oplus-connect-install.log`.
+`install.sh` extracts the required cast icon assets from the official DMG locally, builds `oplus-connectd`, `oplus-connect-ui`, and `oplus-send` in release mode, and installs them into `~/.local/share/oplus-connect` with a launcher at `~/.local/bin/oplus-connect` and a desktop entry at `~/.local/share/applications/oplus-connect.desktop`.
 
 ### Optional: wired USB TUN mode
 
@@ -117,26 +120,35 @@ sudo setcap cap_net_admin+ep ~/.local/share/oplus-connect/bin/oplus-connectd
 ## Usage
 
 - **Launch**: Open **O+ Connect** from your application menu or run `oplus-connect` in a terminal.
-- **First-time pairing**: Click **+ Add device** in O+ Connect and scan the QR code from your phone (**Settings -> Connection & sharing -> Multi-Screen Connect**). Once paired, your phone reconnects automatically over LAN.
-- **Cast shortcuts**:
-  - `Alt+A`: Save a PNG screenshot of the cast window to `~/Pictures/O+Connect/`.
-  - `Esc`: Back (in cast window) or close the tray mini-window.
-  - Hover the bottom edge of the cast window to reveal Back / Home / Recents (or click the pin icon in the titlebar to keep it visible).
-  - Open the `...` menu in the cast titlebar to switch audio output (`PC` / `Phone` / `Both`), rotate orientation, or toggle the `WASD` game keymap.
+- **First-time pairing**: Click **+ Add device** in O+ Connect and scan the QR code from your phone (**Settings → Connection & sharing → Multi-Screen Connect**).
+- **Reconnecting without a popup**:
+  - From your phone: unlock the phone and tap your Linux PC in **O+ Connect / Multi-Screen Connect** — phone-initiated reconnects are accepted silently with **zero confirmation popup**.
+  - From your PC: click **Connect** in the UI (or run `oplus-connectd --send "connect <phone_ip>"`) and tap **Allow** on the phone.
+- **Phone → PC mirroring**: Click **Screen Mirroring** (or pick an app to open in its own floating window).
+  - `Alt+A`: Save a PNG screenshot to `~/Pictures/O+Connect/`.
+  - `Esc`: Back (in cast window).
+  - Hover the bottom edge of the cast window for Back / Home / Recents; open `...` in the titlebar to switch audio output (`PC` / `Phone` / `Both`), rotate, or toggle the `WASD` game keymap.
+- **PC → Phone (Remote Control Linux)**: Click **Chiếu màn hình máy tính** in the UI (or run `oplus-connectd --send "expand start 2"`), approve the XDG Desktop Portal prompt, and control your Linux desktop from your phone with system audio.
 - **File manager access**: Open `webdav://127.0.0.1:46899/` in Dolphin or Nautilus to browse `~/Downloads/O+Connect/` and auto-upload dropped files to your phone.
 
-## Updating
+## Environment Flags
 
-Pull the latest changes and re-run `install.sh`. Your paired devices and settings in `~/.config/` are preserved:
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `OPLUS_BLE_SCAN=1` | Off | Enable background BlueZ BLE Central scanning (disabled by default to avoid 2.4GHz wireless keyboard/mouse interference). |
+| `OPLUS_BLE_ADV=1` | Off | Enable BlueZ BLE Cross-Wakeup broadcast advertising (disabled by default for 2.4GHz coexistence). |
+| `OPLUS_AUTO_DIAL_PROMPT=1` | Off | Re-enable background PC → Phone `UKEY2` auto-dialing (triggers ColorOS's 20s confirmation popup; see [docs/OOBKEY_PROTOCOL.md](docs/OOBKEY_PROTOCOL.md)). |
+
+## Updating & Uninstalling
+
+**Update:**
 
 ```bash
 git pull
 ./install.sh --dmg ~/Downloads/O+Connect.dmg
 ```
 
-## Uninstalling
-
-Remove the installed binaries, launcher, and desktop entry:
+**Uninstall:**
 
 ```bash
 rm -rf ~/.local/share/oplus-connect \
@@ -146,7 +158,7 @@ rm -rf ~/.local/share/oplus-connect \
   ~/.config/autostart/oplus-connect.desktop
 ```
 
-To also wipe saved logins and paired device keys:
+To also remove saved logins and paired device keys:
 
 ```bash
 rm -rf ~/.config/O+Connect ~/.config/oplus-connect-linux-electron ~/.config/oplus-connect-linux
@@ -155,16 +167,21 @@ rm -rf ~/.config/O+Connect ~/.config/oplus-connect-linux-electron ~/.config/oplu
 ## Troubleshooting
 
 - **Daemon logs**: `tail -f /tmp/oplus-connectd.log`
-- **Frontend logs**: Quit O+ Connect, then run `oplus-connect 2>&1 | tee /tmp/oplus-connect-ui.log`.
+- **UI logs**: Quit O+ Connect, then run `oplus-connect 2>&1 | tee /tmp/oplus-connect-ui.log`.
 - **Audio logs**: `journalctl --user -u pipewire -u wireplumber -n 50 --no-pager`
-- **Bluetooth A2DP stuttering on combo Wi-Fi/BT cards**: If your laptop uses a shared Wi-Fi/BT radio (such as Realtek RTL8852AE), restricting BlueZ A2DP codecs to `sbc_xq` / `sbc` / `aac` / `aptx` and raising `bluez5.decode-buffer.latency` in `~/.config/wireplumber/wireplumber.conf.d/` prevents dropouts during 60fps Wi-Fi casting.
+- **Bluetooth A2DP stuttering on combo Wi-Fi/BT cards**: Restricting BlueZ A2DP codecs to `sbc_xq` / `sbc` / `aac` / `aptx` and raising `bluez5.decode-buffer.latency` in `~/.config/wireplumber/wireplumber.conf.d/` prevents dropouts during 60fps Wi-Fi casting.
 
-## Known limits
+## Known Limits
 
-- Some ColorOS port ROMs lack OPPO's vendor `AUDIO_DEVICE_OUT_IP` HAL, causing native WebRTC Opus audio to arrive silent. The daemon automatically falls back to `scrcpy` raw PCM audio (when ADB is connected) or Bluetooth A2DP Sink.
+- **PC-initiated silent reconnect (`OOBKEY`)**: ColorOS `LanServerImpl` only silently accepts PC-initiated LAN SCP connections when authenticated via OPPO's proprietary NDSF TrustRing `OOBKEY` protocol; otherwise ColorOS shows a 20s confirmation popup. Phone-initiated reconnects have no popup. See [docs/OOBKEY_PROTOCOL.md](docs/OOBKEY_PROTOCOL.md) for reverse-engineering notes.
+- Some ColorOS port ROMs lack OPPO's vendor `AUDIO_DEVICE_OUT_IP` HAL, causing native WebRTC Opus audio to arrive silent. The daemon automatically falls back to `scrcpy` raw PCM audio (over ADB) or Bluetooth A2DP Sink.
 - Android's audio policy cannot output to Bluetooth A2DP and the phone speaker simultaneously.
-- **Keyboard & Mouse Sharing** (moving your cursor off-screen onto a nearby tablet/phone without casting, similar to Universal Control) and **Screen Extension** (using a tablet as a second display) are not yet implemented. Keyboard and mouse input inside the screen mirroring window works normally.
 - Sunlogin remote desktop, UWB handoff, and Xiaobu AI are not implemented.
+
+## Credits
+
+- Built upon the clean-room protocol & daemon foundation by [Reiux/oplus-connect-linux](https://github.com/Reiux/oplus-connect-linux) (MIT License).
+- Extended and maintained by [RuriMeiko](https://github.com/RuriMeiko).
 
 ## Disclaimer
 
